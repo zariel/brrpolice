@@ -594,6 +594,12 @@ impl QbittorrentClient {
                 port
             );
         }
+
+        // qBittorrent reports connection attempts before it has a peer ID.
+        if peer.peer_id_client.as_deref().is_none_or(str::is_empty) {
+            return Ok(None);
+        }
+
         let client_name = empty_string_to_none(peer.client.trim().to_string());
         let peer = PeerSnapshot {
             ip,
@@ -1282,6 +1288,7 @@ mod tests {
                     "peers": {
                         "10.0.0.11:51414": {
                             "client": " qBittorrent/5.0.0 ",
+                            "peer_id_client": "qBittorrent",
                             "ip": "10.0.0.11",
                             "port": 51414,
                             "progress": 1.2,
@@ -1291,6 +1298,7 @@ mod tests {
                         },
                         "10.0.0.10:51413": {
                             "client": "",
+                            "peer_id_client": "Unknown",
                             "ip": "10.0.0.10",
                             "port": 51413,
                             "progress": -0.2,
@@ -1341,6 +1349,7 @@ mod tests {
                     "peers": {
                         "not-an-ip:51413": {
                             "client": "qBittorrent/5.0.0",
+                            "peer_id_client": "qBittorrent",
                             "ip": "not-an-ip",
                             "port": 51413,
                             "progress": 0.42,
@@ -1369,6 +1378,7 @@ mod tests {
                     "peers": {
                         "10.0.0.10:51413": {
                             "client": "qBittorrent/5.0.0",
+                            "peer_id_client": "qBittorrent",
                             "ip": "10.0.0.11",
                             "port": 51413,
                             "progress": 0.42,
@@ -1610,7 +1620,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Content-Type", "application/json")
-                    .set_body_string(r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.2.0","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536}},"peers_removed":[]}"#),
+                    .set_body_string(r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.2.0","peer_id_client":"qBittorrent","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536}},"peers_removed":[]}"#),
             )
             .expect(1)
             .mount(&server)
@@ -1823,7 +1833,7 @@ mod tests {
             .and(header("cookie", "SID=abc"))
             .respond_with(
                 ResponseTemplate::new(200).insert_header("Content-Type", "application/json").set_body_string(
-                    r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.0.0","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536},"10.0.0.11:51414":{"client":"","ip":"10.0.0.11","port":51414,"progress":0.9,"dl_speed":1024,"up_speed":2048}},"peers_removed":[]}"#,
+                    r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.0.0","peer_id_client":"qBittorrent","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536},"10.0.0.11:51414":{"client":"","peer_id_client":"Unknown","ip":"10.0.0.11","port":51414,"progress":0.9,"dl_speed":1024,"up_speed":2048}},"peers_removed":[]}"#,
                 ),
             )
             .expect(1)
@@ -2037,7 +2047,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Content-Type", "application/json")
-                    .set_body_string(r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.0.0","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536}},"peers_removed":[]}"#),
+                    .set_body_string(r#"{"rid":15,"peers":{"10.0.0.10:51413":{"client":"qBittorrent/5.0.0","peer_id_client":"qBittorrent","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":32768,"up_speed":65536}},"peers_removed":[]}"#),
             )
             .expect(1)
             .mount(&server)
@@ -2219,7 +2229,7 @@ mod tests {
                     }
                     assert!(request.starts_with(b"GET /api/v2/sync/torrentPeers?"));
 
-                    let body = r#"{"rid":1,"peers":{"10.0.0.10:51413":{"client":"test","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":0,"up_speed":65536,"uploaded":4096}}}"#;
+                    let body = r#"{"rid":1,"peers":{"10.0.0.10:51413":{"client":"test","peer_id_client":"test","ip":"10.0.0.10","port":51413,"progress":0.42,"dl_speed":0,"up_speed":65536,"uploaded":4096}}}"#;
                     stream
                         .write_all(
                             format!(

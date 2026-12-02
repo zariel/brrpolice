@@ -2639,6 +2639,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_poll_cycle_starts_peer_session_only_after_identification() {
+        let persistence = Arc::new(test_persistence().await);
+        persistence.run_migrations().await.unwrap();
+        let metrics = Arc::new(AppMetrics::new());
+        let torrents = ExpectedRequest {
+            method: "GET",
+            path: "/api/v2/torrents/info?filter=active",
+            must_contain: vec![],
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"hash\":\"abc123\",\"name\":\"Example\",\"category\":\"tv\",\"tags\":\"public\",\"num_complete\":5}]",
+        };
+        let unidentified = ExpectedRequest {
+            method: "GET",
+            path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
+            must_contain: vec![],
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"\",\"peer_id_client\":\"\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0,\"dl_speed\":0,\"up_speed\":0}}}",
+        };
+        let (base_url, server) = spawn_server(vec![
+            torrents.clone(),
+            unidentified.clone(),
+            torrents.clone(),
+            unidentified.clone(),
+            torrents.clone(),
+            ExpectedRequest {
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"qBittorrent/5.2.0\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0,\"dl_speed\":0,\"up_speed\":0}}}",
+                ..unidentified.clone()
+            },
+            torrents,
+            ExpectedRequest {
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"\",\"peer_id_client\":\"Unknown\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0,\"dl_speed\":0,\"up_speed\":0}}}",
+                ..unidentified
+            },
+        ])
+        .await;
+
+        let config = Arc::new(test_config(&base_url));
+        let qbittorrent = Arc::new(
+            crate::qbittorrent::QbittorrentClient::new(
+                config.qbittorrent.clone(),
+                "secret".to_string(),
+                config.filters.clone(),
+                config.policy.min_total_seeders,
+                metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(PolicyEngine::new(config.policy.clone(), &config.filters));
+        let (_, shutdown_rx) = watch::channel(false);
+        let mut control = ControlLoop::new(
+            config,
+            persistence.clone(),
+            qbittorrent,
+            policy,
+            Arc::new(ServiceState::new()),
+            metrics,
+            shutdown_rx,
+        );
+
+        for _ in 0..3 {
+            control.run_poll_cycle().await.unwrap();
+            assert_eq!(persistence.count_tracked_peer_sessions().await.unwrap(), 0);
+        }
+
+        control.run_poll_cycle().await.unwrap();
+        let session = persistence
+            .get_peer_session(&PeerObservationId {
+                torrent_hash: "abc123".to_string(),
+                peer_ip: "10.0.0.10".parse().unwrap(),
+                peer_port: 51413,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.sample_count, 1);
+        assert_eq!(session.observed_duration, Duration::ZERO);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn run_poll_cycle_orchestrates_ban_and_persistence() {
         let persistence = Arc::new(test_persistence().await);
         persistence.run_migrations().await.unwrap();
@@ -2702,7 +2781,7 @@ mod tests {
                 method: "GET",
                 path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
                 must_contain: vec!["cookie: SID=abc"],
-                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":128}},\"peers_removed\":[]}",
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":128}},\"peers_removed\":[]}",
             },
             ExpectedRequest {
                 method: "POST",
@@ -2917,7 +2996,7 @@ mod tests {
                 method: "GET",
                 path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
                 must_contain: vec!["cookie: SID=abc"],
-                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":0,\"uploaded\":0}},\"peers_removed\":[]}",
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":0,\"uploaded\":0}},\"peers_removed\":[]}",
             },
             ExpectedRequest {
                 method: "POST",
@@ -3113,7 +3192,7 @@ mod tests {
                 method: "GET",
                 path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
                 must_contain: vec![],
-                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":0,\"uploaded\":0}},\"peers_removed\":[]}",
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51414\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.10\",\"port\":51414,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":0,\"uploaded\":0}},\"peers_removed\":[]}",
             },
             ExpectedRequest {
                 method: "POST",
@@ -3243,7 +3322,7 @@ mod tests {
                 method: "GET",
                 path: "/api/v2/sync/torrentPeers?hash=good222&rid=0",
                 must_contain: vec![],
-                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.20:51413\":{\"client\":\"qBittorrent/5.0.0\",\"ip\":\"10.0.0.20\",\"port\":51413,\"progress\":0.10,\"dl_speed\":1024,\"up_speed\":2048}},\"peers_removed\":[]}",
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.20:51413\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.20\",\"port\":51413,\"progress\":0.10,\"dl_speed\":1024,\"up_speed\":2048}},\"peers_removed\":[]}",
             },
         ])
         .await;
@@ -3510,7 +3589,7 @@ mod tests {
                 method: "GET",
                 path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
                 must_contain: vec![],
-                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"qBittorrent/5.0.0\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":128}},\"peers_removed\":[]}",
+                response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0.1005,\"dl_speed\":1024,\"up_speed\":128}},\"peers_removed\":[]}",
             },
             ExpectedRequest {
                 method: "POST",
