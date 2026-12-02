@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.6](https://github.com/zariel/brrpolice/compare/v0.16.5...v0.16.6) (2026-12-02)
+
+
+### Bug Fixes
+
+* skip peers without a remote peer id ([5b1e9c8](https://github.com/zariel/brrpolice/commit/5b1e9c84ffdbba8532665965929c66cb91a69495))
+
 ## [0.16.5](https://github.com/zariel/brrpolice/compare/v0.16.4...v0.16.5) (2026-11-25)
 
 
