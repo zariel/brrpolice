@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.7](https://github.com/zariel/brrpolice/compare/v0.16.6...v0.16.7) (2026-12-04)
+
+
+### Bug Fixes
+
+* **policy:** reset stale peer sessions ([#19](https://github.com/zariel/brrpolice/issues/19)) ([6a3fba8](https://github.com/zariel/brrpolice/commit/6a3fba841b05b6e8e03c048c56f2b99114207386))
+
 ## [0.16.6](https://github.com/zariel/brrpolice/compare/v0.16.5...v0.16.6) (2026-12-02)
 
 
