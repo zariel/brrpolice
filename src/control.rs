@@ -497,7 +497,11 @@ impl ControlLoop {
                 let existing = self
                     .persistence
                     .get_peer_session(&peer.observation_id)
-                    .await?;
+                    .await?
+                    .filter(|session| {
+                        self.policy
+                            .is_session_within_decay_window(session.last_seen_at, observed_at)
+                    });
                 let carryover = if existing.is_none() {
                     self.persistence
                         .get_latest_peer_session_for_torrent_ip(
@@ -506,11 +510,8 @@ impl ControlLoop {
                         )
                         .await?
                         .filter(|session| {
-                            observed_at >= session.last_seen_at
-                                && observed_at
-                                    .duration_since(session.last_seen_at)
-                                    .unwrap_or_default()
-                                    <= self.config.policy.decay_window
+                            self.policy
+                                .is_session_within_decay_window(session.last_seen_at, observed_at)
                         })
                 } else {
                     None
@@ -630,7 +631,14 @@ impl ControlLoop {
                 let existing = self
                     .persistence
                     .get_peer_policy_session(kind.name(), &peer.observation_id)
-                    .await?;
+                    .await?
+                    .filter(|session| {
+                        observed_at >= session.last_seen_at
+                            && observed_at
+                                .duration_since(session.last_seen_at)
+                                .unwrap_or_default()
+                                <= self.config.policy.receive_idle.sustain_duration
+                    });
                 let carryover = if existing.is_none() {
                     self.persistence
                         .get_latest_peer_policy_session_for_torrent_ip(
@@ -640,27 +648,26 @@ impl ControlLoop {
                         )
                         .await?
                         .filter(|session| {
-                            observed_at >= session.last_seen_at
+                            self.policy
+                                .is_session_within_decay_window(session.last_seen_at, observed_at)
                                 && observed_at
                                     .duration_since(session.last_seen_at)
                                     .unwrap_or_default()
-                                    <= self.config.policy.decay_window
+                                    <= self.config.policy.receive_idle.sustain_duration
                         })
                 } else {
                     None
                 };
-                let mut policy_context = peer_context.clone();
-                if let Some(first_seen_at) = existing
-                    .as_ref()
-                    .or(carryover.as_ref())
-                    .map(|session| session.first_seen_at)
-                {
-                    policy_context.first_seen_at = first_seen_at;
-                }
-                let evaluation = self.policy.evaluate_receive_idle_peer(
-                    &policy_context,
-                    existing.as_ref().or(carryover.as_ref()),
-                );
+                let previous = existing.as_ref().or(carryover.as_ref());
+                let policy_context = PeerContext {
+                    first_seen_at: previous
+                        .map(|session| session.first_seen_at)
+                        .unwrap_or(observed_at),
+                    ..peer_context.clone()
+                };
+                let evaluation = self
+                    .policy
+                    .evaluate_receive_idle_peer(&policy_context, previous);
                 self.metrics
                     .record_peer_evaluated(kind.name(), evaluation.is_bad_sample);
                 self.metrics
@@ -2718,6 +2725,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_poll_cycle_restarts_stale_receive_idle_alongside_fresh_score_session() {
+        let persistence = Arc::new(test_persistence().await);
+        persistence.run_migrations().await.unwrap();
+        let metrics = Arc::new(AppMetrics::new());
+        let torrents = ExpectedRequest {
+            method: "GET",
+            path: "/api/v2/torrents/info?filter=active",
+            must_contain: vec![],
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"hash\":\"abc123\",\"name\":\"Example\",\"category\":\"tv\",\"tags\":\"public\",\"num_complete\":5}]",
+        };
+        let peers = ExpectedRequest {
+            method: "GET",
+            path: "/api/v2/sync/torrentPeers?hash=abc123&rid=0",
+            must_contain: vec![],
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rid\":15,\"peers\":{\"10.0.0.10:51413\":{\"client\":\"qBittorrent/5.0.0\",\"peer_id_client\":\"qBittorrent\",\"ip\":\"10.0.0.10\",\"port\":51413,\"progress\":0.10,\"dl_speed\":1024,\"up_speed\":0,\"uploaded\":0}}}",
+        };
+        let (base_url, server) =
+            spawn_server(vec![torrents.clone(), peers.clone(), torrents, peers]).await;
+
+        let mut config = test_config(&base_url);
+        config.policy.receive_idle.sustain_duration = Duration::from_secs(300);
+        let config = Arc::new(config);
+        let qbittorrent = Arc::new(
+            crate::qbittorrent::QbittorrentClient::new(
+                config.qbittorrent.clone(),
+                "secret".to_string(),
+                config.filters.clone(),
+                config.policy.min_total_seeders,
+                metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(PolicyEngine::new(config.policy.clone(), &config.filters));
+        let (_, shutdown_rx) = watch::channel(false);
+        let mut control = ControlLoop::new(
+            config,
+            persistence.clone(),
+            qbittorrent,
+            policy,
+            Arc::new(ServiceState::new()),
+            metrics,
+            shutdown_rx,
+        );
+
+        control.run_poll_cycle().await.unwrap();
+        let observation_id = PeerObservationId {
+            torrent_hash: "abc123".to_string(),
+            peer_ip: "10.0.0.10".parse().unwrap(),
+            peer_port: 51413,
+        };
+        let idle_policy_name = crate::policy::RECEIVE_IDLE_POLICY_NAME;
+        let mut score = persistence
+            .get_peer_session(&observation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut idle = persistence
+            .get_peer_policy_session(idle_policy_name, &observation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        score.first_seen_at -= Duration::from_secs(360);
+        score.observed_duration = Duration::from_secs(360);
+        idle.first_seen_at -= Duration::from_secs(360);
+        idle.last_seen_at -= Duration::from_secs(301);
+        idle.observed_duration = Duration::from_secs(59);
+        persistence
+            .upsert_peer_session(&score, "policy-v1")
+            .await
+            .unwrap();
+        persistence
+            .upsert_peer_policy_session(&idle, "policy-v1")
+            .await
+            .unwrap();
+
+        control.run_poll_cycle().await.unwrap();
+        let score_after = persistence
+            .get_peer_session(&observation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let idle_after = persistence
+            .get_peer_policy_session(idle_policy_name, &observation_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(score_after.first_seen_at, score.first_seen_at);
+        assert_eq!(score_after.sample_count, 2);
+        assert_eq!(idle_after.observed_duration, Duration::ZERO);
+        assert_eq!(idle_after.first_seen_at, idle_after.last_seen_at);
+        assert_eq!(idle_after.sample_count, 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn run_poll_cycle_orchestrates_ban_and_persistence() {
         let persistence = Arc::new(test_persistence().await);
         persistence.run_migrations().await.unwrap();
@@ -3543,6 +3646,7 @@ mod tests {
         let persistence = Arc::new(test_persistence().await);
         persistence.run_migrations().await.unwrap();
         let metrics = Arc::new(AppMetrics::new());
+        let seeded_now = std::time::SystemTime::now();
         persistence
             .upsert_peer_session(
                 &PeerSessionState {
@@ -3555,8 +3659,8 @@ mod tests {
                         torrent_hash: "abc123".to_string(),
                         peer_ip: "10.0.0.10".parse().unwrap(),
                     },
-                    first_seen_at: std::time::UNIX_EPOCH,
-                    last_seen_at: std::time::UNIX_EPOCH + Duration::from_secs(60),
+                    first_seen_at: seeded_now - Duration::from_secs(180),
+                    last_seen_at: seeded_now - Duration::from_secs(60),
                     baseline_progress: 0.10,
                     latest_progress: 0.10,
                     rolling_avg_up_rate_bps: 512,
@@ -3570,7 +3674,7 @@ mod tests {
                     sample_count: 2,
                     last_torrent_seeder_count: 5,
                     last_exemption_reason: None,
-                    bannable_since: Some(std::time::UNIX_EPOCH + Duration::from_secs(30)),
+                    bannable_since: Some(seeded_now - Duration::from_secs(30)),
                     last_ban_decision_at: None,
                 },
                 "policy-v1",
