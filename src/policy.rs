@@ -200,11 +200,24 @@ impl PolicyEngine {
         session
     }
 
+    pub fn is_session_within_decay_window(
+        &self,
+        last_seen_at: SystemTime,
+        observed_at: SystemTime,
+    ) -> bool {
+        observed_at >= last_seen_at
+            && observed_at.duration_since(last_seen_at).unwrap_or_default()
+                <= self.config.decay_window
+    }
+
     pub fn evaluate_peer(
         &self,
         peer: &PeerContext,
         existing: Option<&PeerSessionState>,
     ) -> PeerEvaluation {
+        let existing = existing.filter(|previous| {
+            self.is_session_within_decay_window(previous.last_seen_at, peer.observed_at)
+        });
         if existing.is_none() {
             let mut session = self.begin_session(peer, None);
             let sample_duration = peer
@@ -682,12 +695,7 @@ impl PolicyEngine {
         previous.observation_id != *observation_id
             && previous.observation_id.torrent_hash == observation_id.torrent_hash
             && previous.offence_identity == *offence_identity
-            && peer.observed_at >= previous.last_seen_at
-            && peer
-                .observed_at
-                .duration_since(previous.last_seen_at)
-                .unwrap_or_default()
-                <= self.config.decay_window
+            && self.is_session_within_decay_window(previous.last_seen_at, peer.observed_at)
     }
 
     fn can_carry_over_policy(
@@ -700,12 +708,7 @@ impl PolicyEngine {
         previous.observation_id != *observation_id
             && previous.observation_id.torrent_hash == observation_id.torrent_hash
             && previous.offence_identity == *offence_identity
-            && peer.observed_at >= previous.last_seen_at
-            && peer
-                .observed_at
-                .duration_since(previous.last_seen_at)
-                .unwrap_or_default()
-                <= self.config.decay_window
+            && self.is_session_within_decay_window(previous.last_seen_at, peer.observed_at)
     }
 
     fn can_carry_over_receive_idle_session(
@@ -1746,6 +1749,112 @@ mod tests {
     }
 
     #[test]
+    fn same_endpoint_observations_within_decay_window_keep_accumulating() {
+        let config = PolicyConfig {
+            new_peer_grace_period: Duration::from_secs(1),
+            decay_window: Duration::from_secs(600),
+            score: score_policy_for_tests(300, 180, 0.01),
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, &FiltersConfig::default());
+
+        let first = engine.evaluate_peer(&seeded_peer(120, 0.10, 500), None);
+        let second = engine.evaluate_peer(&seeded_peer(130, 0.10, 500), Some(&first.session));
+        let third = engine.evaluate_peer(&seeded_peer(140, 0.10, 500), Some(&second.session));
+
+        assert_eq!(third.session.sample_count, 3);
+        assert_eq!(third.sample_duration, Duration::from_secs(10));
+        assert_eq!(third.session.bad_duration, Duration::from_secs(80));
+    }
+
+    #[test]
+    fn same_endpoint_return_after_decay_window_starts_fresh_evidence() {
+        let config = PolicyConfig {
+            new_peer_grace_period: Duration::from_secs(1),
+            decay_window: Duration::from_secs(600),
+            score: score_policy_for_tests(300, 180, 0.01),
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, &FiltersConfig::default());
+        let first = engine.evaluate_peer(&seeded_peer(120, 0.10, 500), None);
+
+        let mut returned_peer = seeded_peer(3_721, 0.10, 500);
+        returned_peer.first_seen_at = returned_peer.observed_at - Duration::from_secs(10);
+        let returned = engine.evaluate_peer(&returned_peer, Some(&first.session));
+
+        assert_eq!(returned.session.sample_count, 1);
+        assert_eq!(returned.sample_duration, Duration::from_secs(10));
+        assert_eq!(returned.session.observed_duration, Duration::from_secs(10));
+        assert_eq!(returned.session.bad_duration, Duration::from_secs(10));
+        assert_eq!(returned.session.first_seen_at, returned_peer.first_seen_at);
+
+        let later = engine.evaluate_peer(&seeded_peer(3_901, 0.10, 500), Some(&returned.session));
+        let bannable = engine.evaluate_peer(&seeded_peer(4_021, 0.10, 500), Some(&later.session));
+        assert!(bannable.is_bannable);
+        match engine.decide_ban(
+            &seeded_peer(4_021, 0.10, 500),
+            &bannable,
+            &OffenceHistory {
+                offence_count: 2,
+                last_ban_expires_at: None,
+            },
+        ) {
+            BanDisposition::Ban(decision) => assert_eq!(decision.offence_number, 3),
+            other => {
+                panic!("expected preserved offence history to produce offence three, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_within_decay_window_preserves_bad_history_and_churn() {
+        let config = PolicyConfig {
+            new_peer_grace_period: Duration::from_secs(1),
+            decay_window: Duration::from_secs(600),
+            score: churn_enabled_score_policy_for_tests(),
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, &FiltersConfig::default());
+        let first = engine.evaluate_peer(&seeded_peer(120, 0.10, 0), None);
+
+        let mut reconnected_peer = seeded_peer(180, 0.10, 0);
+        reconnected_peer.peer.port = 51414;
+        let reconnected = engine.evaluate_peer(&reconnected_peer, Some(&first.session));
+
+        assert!(reconnected.is_bad_sample);
+        assert_eq!(reconnected.session.sample_count, 2);
+        assert_eq!(reconnected.session.bad_duration, Duration::from_secs(120));
+        assert_eq!(reconnected.session.churn_reconnect_count, 1);
+        assert_eq!(
+            reconnected.session.first_seen_at,
+            first.session.first_seen_at
+        );
+    }
+
+    #[test]
+    fn reconnect_after_decay_window_does_not_carry_stale_history() {
+        let config = PolicyConfig {
+            new_peer_grace_period: Duration::from_secs(1),
+            decay_window: Duration::from_secs(600),
+            score: churn_enabled_score_policy_for_tests(),
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, &FiltersConfig::default());
+        let first = engine.evaluate_peer(&seeded_peer(120, 0.10, 0), None);
+
+        let mut reconnected_peer = seeded_peer(3_721, 0.10, 0);
+        reconnected_peer.peer.port = 51414;
+        reconnected_peer.first_seen_at = reconnected_peer.observed_at - Duration::from_secs(10);
+        let reconnected = engine.begin_session(&reconnected_peer, Some(&first.session));
+
+        assert_eq!(reconnected.sample_count, 1);
+        assert_eq!(reconnected.observed_duration, Duration::from_secs(10));
+        assert_eq!(reconnected.bad_duration, Duration::ZERO);
+        assert_eq!(reconnected.churn_reconnect_count, 0);
+        assert_eq!(reconnected.first_seen_at, reconnected_peer.first_seen_at);
+    }
+
+    #[test]
     fn churn_amplifier_accumulates_on_repeated_bad_reconnects() {
         let config = PolicyConfig {
             new_peer_grace_period: Duration::from_secs(1),
@@ -1941,7 +2050,7 @@ mod tests {
         let initial = engine.evaluate_peer(&peer, None);
         let banned_session = engine.record_ban_decision(&initial.session, peer.observed_at);
 
-        let recovered_peer = seeded_peer(1140, 0.20, 5_000);
+        let recovered_peer = seeded_peer(840, 0.20, 5_000);
         let recovered = engine.evaluate_peer(&recovered_peer, Some(&banned_session));
 
         assert!(!recovered.is_bad_sample);
@@ -2039,10 +2148,13 @@ mod tests {
             .evaluate_receive_idle_peer(&seeded_peer_with_uploaded(210, 0), Some(&first.session));
         assert_eq!(second.session.bad_duration, Duration::from_secs(30));
 
-        let returned_peer = seeded_peer_with_uploaded(600, 0);
+        let mut returned_peer = seeded_peer_with_uploaded(600, 0);
+        returned_peer.first_seen_at = returned_peer.observed_at;
         let returned = engine.evaluate_receive_idle_peer(&returned_peer, Some(&second.session));
 
         assert!(!returned.is_bad_sample);
+        assert_eq!(returned.sample_duration, Duration::ZERO);
+        assert_eq!(returned.session.observed_duration, Duration::ZERO);
         assert_eq!(returned.session.bad_duration, Duration::ZERO);
         assert!(!returned.is_bannable);
     }
