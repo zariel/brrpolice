@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.8](https://github.com/zariel/brrpolice/compare/v0.16.7...v0.16.8) (2026-12-11)
+
+
+### Continuous Integration
+
+* add oci source label to image ([#21](https://github.com/zariel/brrpolice/issues/21)) ([9c8cf60](https://github.com/zariel/brrpolice/commit/9c8cf60282fbfce04a6ffd783e2bbe33715617b8))
+
 ## [0.16.7](https://github.com/zariel/brrpolice/compare/v0.16.6...v0.16.7) (2026-12-04)
 
 
