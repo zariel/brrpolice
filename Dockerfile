@@ -44,6 +44,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
+LABEL org.opencontainers.image.source="https://github.com/zariel/brrpolice"
+
 WORKDIR /app
 
 COPY --from=builder /workspace/artifacts/brrpolice /app/brrpolice
