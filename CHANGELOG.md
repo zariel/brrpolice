@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.8](https://github.com/zariel/brrpolice/compare/v0.16.7...v0.16.8) (2026-12-27)
+
+
+### Features
+
+* **chart:** add statefulset recreate strategy ([#24](https://github.com/zariel/brrpolice/issues/24)) ([523251c](https://github.com/zariel/brrpolice/commit/523251c838ba4e4130e05922866a9b887d075df0))
+* **qbittorrent:** add exclusive ban list mode ([#26](https://github.com/zariel/brrpolice/issues/26)) ([72c306c](https://github.com/zariel/brrpolice/commit/72c306c72110f021fc46988495d48dedbd73fd42))
+
+
+### Continuous Integration
+
+* add oci source label to image ([#21](https://github.com/zariel/brrpolice/issues/21)) ([9c8cf60](https://github.com/zariel/brrpolice/commit/9c8cf60282fbfce04a6ffd783e2bbe33715617b8))
+
 ## [0.16.7](https://github.com/zariel/brrpolice/compare/v0.16.6...v0.16.7) (2026-12-04)
 
 
