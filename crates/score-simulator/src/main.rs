@@ -271,14 +271,9 @@ fn process_fields(
     let mut evaluation =
         policy.evaluate_peer(&peer_context, existing.as_ref().or(carryover.as_ref()));
     if config.hydrate_logged_score_state {
-        hydrate_evaluation_from_log_fields(&mut evaluation, &fields, config);
+        hydrate_evaluation_from_log_fields(&mut evaluation, &fields);
     } else if let Some(seconds) = fields.observed_duration_seconds {
         evaluation.session.observed_duration = Duration::from_secs(seconds);
-        let exemption_free = evaluation.session.last_exemption_reason.is_none();
-        evaluation.is_bannable = exemption_free
-            && evaluation.session.observed_duration >= config.policy.score.min_observation_duration
-            && evaluation.session.ban_score_above_threshold_duration
-                >= config.policy.score.sustain_duration;
     }
     let history = state
         .offences
@@ -428,7 +423,6 @@ fn extract_log_fields(
 fn hydrate_evaluation_from_log_fields(
     evaluation: &mut brrpolice::types::PeerEvaluation,
     fields: &LogFields,
-    config: &SimulatorConfig,
 ) {
     evaluation.progress_delta = fields.progress_delta;
     evaluation.session.rolling_avg_up_rate_bps = fields.average_upload_rate_bps;
@@ -447,12 +441,6 @@ fn hydrate_evaluation_from_log_fields(
     if let Some(risk) = fields.sample_score_risk {
         evaluation.sample_score_risk = risk;
     }
-
-    let exemption_free = evaluation.session.last_exemption_reason.is_none();
-    evaluation.is_bannable = exemption_free
-        && evaluation.session.observed_duration >= config.policy.score.min_observation_duration
-        && evaluation.session.ban_score_above_threshold_duration
-            >= config.policy.score.sustain_duration;
 }
 
 fn print_summary(config: &SimulatorConfig, summary: &Summary, state: &ReplayState) {
