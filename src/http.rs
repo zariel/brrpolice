@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tracing::{error, info};
 
 use crate::{
+    bans::{BanMutation, BanRemoval, ReconcileError},
     config::AppConfig,
     metrics::AppMetrics,
     persistence::{ActiveBanRecord, Persistence},
@@ -244,7 +245,10 @@ async fn admin_state(State(state): State<HttpState>) -> impl IntoResponse {
                 .into_response();
         }
     };
-    let active_bans = managed_active_bans(&all_bans, now);
+    let active_bans = all_bans
+        .into_iter()
+        .filter(|ban| ban.is_active_at(now))
+        .collect::<Vec<_>>();
     let pending_ban_intent_count = match state.persistence.count_pending_ban_intents().await {
         Ok(count) => count,
         Err(error) => {
@@ -287,212 +291,110 @@ async fn clear_ban(
             .into_response();
     }
 
-    let now = SystemTime::now();
-    let all_bans = match state.persistence.load_active_bans().await {
-        Ok(bans) => bans,
-        Err(error) => {
-            error!(?error, "failed to load active bans for clear ban");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "failed to load active bans"
-                })),
-            )
-                .into_response();
-        }
+    let removal = BanRemoval::One {
+        ip: peer_ip,
+        port: peer_port,
+        scope: &query.scope,
     };
-
-    let previous_managed = managed_active_bans(&all_bans, now);
-    if !all_bans.iter().any(|ban| {
-        ban.peer_ip == peer_ip
-            && ban.peer_port == peer_port
-            && ban.scope == query.scope
-            && ban.reconciled_at.is_none()
-    }) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "active ban not found"
-            })),
+    match clear_bans(&state, removal).await {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(ClearBanResponse {
+                cleared: true,
+                peer_ip,
+                peer_port,
+                scope: query.scope,
+                active_ban_count: result.active_ban_count,
+                managed_banned_ip_count: result.managed_banned_ip_count,
+            }),
         )
-            .into_response();
+            .into_response(),
+        Err(error) => error.into_response(),
     }
-    let remaining_managed = previous_managed
-        .iter()
-        .filter(|ban| {
-            !(ban.peer_ip == peer_ip && ban.peer_port == peer_port && ban.scope == query.scope)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-
-    let sync_result = match state
-        .qbittorrent
-        .reconcile_expired_bans(&remaining_managed, &previous_managed)
-        .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            error!(?error, "failed to reconcile qbittorrent bans for clear ban");
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": "failed to reconcile qbittorrent ban list"
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    match state
-        .persistence
-        .mark_active_ban_reconciled(peer_ip, peer_port, &query.scope, now)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": "active ban changed concurrently; retry request"
-                })),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            error!(?error, "failed to persist clear ban");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "failed to update active ban state"
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    let active_ban_count = match state.persistence.count_active_bans().await {
-        Ok(count) => count,
-        Err(error) => {
-            error!(?error, "failed to refresh active ban count");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "ban cleared but failed to refresh active ban count"
-                })),
-            )
-                .into_response();
-        }
-    };
-    state.metrics.set_active_bans(active_ban_count);
-
-    (
-        StatusCode::OK,
-        Json(ClearBanResponse {
-            cleared: true,
-            peer_ip,
-            peer_port,
-            scope: query.scope,
-            active_ban_count,
-            managed_banned_ip_count: sync_result.banned_ips.len(),
-        }),
-    )
-        .into_response()
 }
 
 async fn clear_all_bans(State(state): State<HttpState>) -> impl IntoResponse {
-    let now = SystemTime::now();
-    let all_bans = match state.persistence.load_active_bans().await {
-        Ok(bans) => bans,
-        Err(error) => {
-            error!(?error, "failed to load active bans for clear all");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "failed to load active bans"
-                })),
-            )
-                .into_response();
-        }
-    };
-    let previous_managed = managed_active_bans(&all_bans, now);
-    let pending_clear = all_bans
-        .into_iter()
-        .filter(|ban| ban.reconciled_at.is_none())
-        .collect::<Vec<_>>();
-
-    let sync_result = match state
-        .qbittorrent
-        .reconcile_expired_bans(&[], &previous_managed)
-        .await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            error!(?error, "failed to reconcile qbittorrent bans for clear all");
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": "failed to reconcile qbittorrent ban list"
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    for ban in &pending_clear {
-        if let Err(error) = state
-            .persistence
-            .mark_active_ban_reconciled(ban.peer_ip, ban.peer_port, &ban.scope, now)
-            .await
-        {
-            error!(
-                ?error,
-                peer_ip = %ban.peer_ip,
-                peer_port = ban.peer_port,
-                scope = %ban.scope,
-                "failed to persist clear all ban"
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "failed to update active ban state"
-                })),
-            )
-                .into_response();
-        }
+    match clear_bans(&state, BanRemoval::All).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(error) => error.into_response(),
     }
-
-    let active_ban_count = match state.persistence.count_active_bans().await {
-        Ok(count) => count,
-        Err(error) => {
-            error!(?error, "failed to refresh active ban count after clear all");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "bans cleared but failed to refresh active ban count"
-                })),
-            )
-                .into_response();
-        }
-    };
-    state.metrics.set_active_bans(active_ban_count);
-
-    (
-        StatusCode::OK,
-        Json(ClearAllBansResponse {
-            cleared_count: pending_clear.len(),
-            active_ban_count,
-            managed_banned_ip_count: sync_result.banned_ips.len(),
-        }),
-    )
-        .into_response()
 }
 
-fn managed_active_bans(records: &[ActiveBanRecord], as_of: SystemTime) -> Vec<ActiveBanRecord> {
-    records
-        .iter()
-        .filter(|ban| ban.reconciled_at.is_none() && ban.expires_at > as_of)
-        .cloned()
-        .collect()
+async fn clear_bans(
+    state: &HttpState,
+    removal: BanRemoval<'_>,
+) -> Result<ClearAllBansResponse, ClearBansError> {
+    let mutation = BanMutation::lock(&state.persistence, &state.qbittorrent).await;
+    let all_bans = state
+        .persistence
+        .load_active_bans()
+        .await
+        .map_err(|error| {
+            clear_bans_error(
+                error,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to load active bans",
+            )
+        })?;
+    let require_match = matches!(removal, BanRemoval::One { .. });
+    let result = mutation
+        .reconcile(&all_bans, removal, SystemTime::now())
+        .await
+        .map_err(|error| match error {
+            ReconcileError::Sync(error) => clear_bans_error(
+                error,
+                StatusCode::BAD_GATEWAY,
+                "failed to reconcile qbittorrent ban list",
+            ),
+            ReconcileError::Store(error) => clear_bans_error(
+                error,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to update active ban state",
+            ),
+        })?;
+    if require_match && result.removed_count == 0 {
+        return Err(ClearBansError(
+            StatusCode::NOT_FOUND,
+            "active ban not found",
+        ));
+    }
+
+    let count = state
+        .persistence
+        .count_active_bans()
+        .await
+        .map_err(|error| {
+            clear_bans_error(
+                error,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "bans cleared but failed to refresh active ban count",
+            )
+        })?;
+    state.metrics.set_active_bans(count);
+
+    Ok(ClearAllBansResponse {
+        cleared_count: result.removed_count,
+        active_ban_count: count,
+        managed_banned_ip_count: result.managed_ip_count,
+    })
+}
+
+struct ClearBansError(StatusCode, &'static str);
+
+impl IntoResponse for ClearBansError {
+    fn into_response(self) -> Response {
+        let Self(status, message) = self;
+        (status, Json(serde_json::json!({"error": message}))).into_response()
+    }
+}
+
+fn clear_bans_error(
+    error: anyhow::Error,
+    status: StatusCode,
+    message: &'static str,
+) -> ClearBansError {
+    error!(?error, message);
+    ClearBansError(status, message)
 }
 
 fn active_ban_view(record: ActiveBanRecord) -> ActiveBanView {
@@ -752,7 +654,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_ban_reconciles_qb_and_marks_ban_reconciled() {
+    async fn concurrent_clear_requests_reconcile_the_same_ban_once() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v2/app/preferences"))
@@ -768,7 +670,7 @@ mod tests {
             .and(path("/api/v2/app/setPreferences"))
             .and(body_string_contains("10.0.0.11"))
             .and(body_string_contains("198.51.100.0%2F24"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(50)))
             .expect(1)
             .mount(&server)
             .await;
@@ -796,18 +698,19 @@ mod tests {
             .await
             .unwrap();
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/admin/bans/10.0.0.10/51413?scope=torrent%3Aabc123")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
+        let request = || {
+            Request::builder()
+                .method("DELETE")
+                .uri("/admin/bans/10.0.0.10/51413?scope=torrent%3Aabc123")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (first, second) = tokio::join!(app.clone().oneshot(request()), app.oneshot(request()));
+        let mut responses = [first.unwrap(), second.unwrap()];
+        responses.sort_by_key(|response| response.status());
+        let [response, duplicate] = responses;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(duplicate.status(), StatusCode::NOT_FOUND);
         let body = body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -855,7 +758,7 @@ mod tests {
                 51413,
                 "torrent:abc123",
                 now - Duration::from_secs(60),
-                now + Duration::from_secs(3600),
+                now - Duration::from_secs(1),
             ))
             .await
             .unwrap();
@@ -900,6 +803,15 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(0)
         );
+        let requests = server.received_requests().await.unwrap();
+        let payload = &requests
+            .iter()
+            .find(|request| request.url.path().ends_with("/setPreferences"))
+            .unwrap()
+            .body;
+        let payload = std::str::from_utf8(payload).unwrap();
+        assert!(!payload.contains("10.0.0.10"));
+        assert!(!payload.contains("10.0.0.11"));
         assert_eq!(persistence.count_active_bans().await.unwrap(), 0);
     }
 
