@@ -256,7 +256,7 @@ impl PolicyEngine {
             }
             session.churn_amplifier = 0.0;
 
-            let is_bannable = self.is_bannable(&session, exemption.is_none());
+            let is_bannable = self.is_bannable(&session);
             if is_bannable {
                 session.bannable_since = Some(peer.observed_at);
             }
@@ -399,7 +399,7 @@ impl PolicyEngine {
             return BanDisposition::Exempt(exemption);
         }
 
-        if !evaluation.is_bannable {
+        if !self.is_bannable(&evaluation.session) {
             return BanDisposition::NotBannableYet {
                 observed_duration: evaluation.session.observed_duration,
                 required_observation: self.config.score.min_observation_duration,
@@ -853,11 +853,11 @@ impl PolicyEngine {
             .round() as u64
     }
 
-    fn is_bannable(&self, session: &PeerSessionState, exemption_free: bool) -> bool {
+    fn is_bannable(&self, session: &PeerSessionState) -> bool {
         self.is_bannable_with_metrics(
             session.observed_duration,
             session.ban_score_above_threshold_duration,
-            exemption_free,
+            session.last_exemption_reason.is_none(),
         )
     }
 
@@ -1424,10 +1424,13 @@ mod tests {
             ..PolicyConfig::default()
         };
         let engine = PolicyEngine::new(config, &FiltersConfig::default());
-        let evaluation = engine.evaluate_peer(&seeded_peer(120, 0.10, 500), None);
+        let peer = seeded_peer(120, 0.10, 500);
+        let mut evaluation = engine.evaluate_peer(&peer, None);
+        assert!(!evaluation.is_bannable);
+        evaluation.is_bannable = true;
 
         assert_eq!(
-            engine.decide_ban(&seeded_peer(120, 0.10, 500), &evaluation, &empty_history()),
+            engine.decide_ban(&peer, &evaluation, &empty_history()),
             BanDisposition::NotBannableYet {
                 observed_duration: Duration::from_secs(60),
                 required_observation: Duration::from_secs(600),
