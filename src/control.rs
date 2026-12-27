@@ -1314,10 +1314,7 @@ impl ControlLoop {
         }
 
         let mut ban_count = 0;
-        let mut action_order = (0..actions.len()).collect::<Vec<_>>();
-        action_order.sort_by_key(|index| actions[*index].decision.ttl);
-        for index in action_order {
-            let action = &actions[index];
+        for action in actions {
             let stored = match self.record_ban_enforcement(action, observed_at).await {
                 Ok(stored) => stored,
                 Err(error) => {
@@ -1742,7 +1739,7 @@ impl ControlLoop {
                 return Err(error);
             }
         };
-        // A retry after a failed intent delete is duplicate-suppressed and returns no active ban.
+        // A suppressed replay or a shorter overlapping ban leaves the active set intact.
         if let Some(active_ban) = stored.active_ban {
             active_bans.push(active_ban);
         }
