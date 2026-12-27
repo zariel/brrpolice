@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.9](https://github.com/zariel/brrpolice/compare/v0.16.8...v0.16.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* **bans:** preserve the latest expiry ([a773a60](https://github.com/zariel/brrpolice/commit/a773a60b5c79ede02f9bcc6991a5329437a68a9c))
+* **bans:** unify ban list reconciliation ([a57191a](https://github.com/zariel/brrpolice/commit/a57191abf4ff7fa5009ee21d499b6023eed5f926))
+* **config:** resolve score aliases once ([b3964e4](https://github.com/zariel/brrpolice/commit/b3964e46581e484b3702e54236f6be77690730a5))
+* **config:** use one source for defaults ([1c40f9f](https://github.com/zariel/brrpolice/commit/1c40f9fbde1132882d4a6c024ab238afd8e51db7))
+* **policy:** centralize receive-idle reuse ([985946c](https://github.com/zariel/brrpolice/commit/985946c5f473737acada74ceb35747b360eb626d))
+* **policy:** own score ban eligibility ([8a7ea63](https://github.com/zariel/brrpolice/commit/8a7ea63b60b023a8c271dc201b5a16f31804806c))
+* **sim:** match the ip-wide ban scope ([e790663](https://github.com/zariel/brrpolice/commit/e790663397c975294062e7f21543fdcd112fb503))
+
 ## [0.16.8](https://github.com/zariel/brrpolice/compare/v0.16.7...v0.16.8) (2026-12-27)
 
 
