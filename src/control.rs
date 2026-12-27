@@ -633,11 +633,8 @@ impl ControlLoop {
                     .get_peer_policy_session(kind.name(), &peer.observation_id)
                     .await?
                     .filter(|session| {
-                        observed_at >= session.last_seen_at
-                            && observed_at
-                                .duration_since(session.last_seen_at)
-                                .unwrap_or_default()
-                                <= self.config.policy.receive_idle.sustain_duration
+                        self.policy
+                            .can_reuse_receive_idle_session(session, peer_context)
                     });
                 let carryover = if existing.is_none() {
                     self.persistence
@@ -647,22 +644,12 @@ impl ControlLoop {
                             peer.observation_id.peer_ip,
                         )
                         .await?
-                        .filter(|session| {
-                            self.policy
-                                .is_session_within_decay_window(session.last_seen_at, observed_at)
-                                && observed_at
-                                    .duration_since(session.last_seen_at)
-                                    .unwrap_or_default()
-                                    <= self.config.policy.receive_idle.sustain_duration
-                        })
                 } else {
                     None
                 };
                 let previous = existing.as_ref().or(carryover.as_ref());
                 let policy_context = PeerContext {
-                    first_seen_at: previous
-                        .map(|session| session.first_seen_at)
-                        .unwrap_or(observed_at),
+                    first_seen_at: observed_at,
                     ..peer_context.clone()
                 };
                 let evaluation = self

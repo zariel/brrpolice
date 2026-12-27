@@ -473,7 +473,7 @@ impl PolicyEngine {
         updated
     }
 
-    pub fn begin_receive_idle_session(
+    fn begin_receive_idle_session(
         &self,
         peer: &PeerContext,
         carryover: Option<&PeerPolicySessionState>,
@@ -499,20 +499,7 @@ impl PolicyEngine {
             last_ban_decision_at: None,
         };
 
-        if let Some(previous) = carryover.filter(|previous| {
-            previous.policy_name == RECEIVE_IDLE_POLICY_NAME
-                && (self.can_continue_policy_session(
-                    previous,
-                    &observation_id,
-                    &offence_identity,
-                    peer,
-                ) || self.can_carry_over_policy(
-                    previous,
-                    &observation_id,
-                    &offence_identity,
-                    peer,
-                ))
-        }) {
+        if let Some(previous) = carryover {
             let sample_duration = peer
                 .observed_at
                 .duration_since(previous.last_seen_at)
@@ -533,25 +520,18 @@ impl PolicyEngine {
         peer: &PeerContext,
         existing: Option<&PeerPolicySessionState>,
     ) -> PeerPolicyEvaluation {
-        let observation_id = self.peer_observation_id(peer);
-        let offence_identity = self.offence_identity(peer);
-        let previous = existing
-            .filter(|previous| {
-                previous.policy_name == RECEIVE_IDLE_POLICY_NAME
-                    && (self.can_continue_receive_idle_session(
-                        previous,
-                        &observation_id,
-                        &offence_identity,
-                        peer,
-                    ) || self.can_carry_over_receive_idle_session(
-                        previous,
-                        &observation_id,
-                        &offence_identity,
-                        peer,
-                    ))
-            })
-            .cloned();
-        let mut session = self.begin_receive_idle_session(peer, previous.as_ref());
+        let previous =
+            existing.filter(|session| self.can_reuse_receive_idle_session(session, peer));
+        let first_seen_at = match (previous, existing) {
+            (Some(session), _) => session.first_seen_at,
+            (None, Some(_)) => peer.observed_at,
+            (None, None) => peer.first_seen_at,
+        };
+        let peer = &PeerContext {
+            first_seen_at,
+            ..peer.clone()
+        };
+        let mut session = self.begin_receive_idle_session(peer, previous);
         let sample_duration = previous
             .as_ref()
             .map(|previous| {
@@ -574,17 +554,12 @@ impl PolicyEngine {
                 _ => None,
             }
         });
-        let exemption = self.classify_exemption(peer);
         let is_bad_sample = self.config.receive_idle.enabled
-            && exemption.is_none()
+            && session.last_exemption_reason.is_none()
             && peer.peer.up_rate_bps <= self.config.receive_idle.max_upload_rate_bps
             && uploaded_delta_bytes
                 .is_some_and(|delta| delta <= self.config.receive_idle.max_uploaded_delta_bytes);
 
-        session.last_seen_at = peer.observed_at;
-        session.last_uploaded_bytes = peer.peer.uploaded_bytes;
-        session.last_upload_rate_bps = peer.peer.up_rate_bps;
-        session.last_exemption_reason = exemption;
         session.bad_duration = if is_bad_sample {
             session.bad_duration + sample_duration
         } else {
@@ -698,61 +673,21 @@ impl PolicyEngine {
             && self.is_session_within_decay_window(previous.last_seen_at, peer.observed_at)
     }
 
-    fn can_carry_over_policy(
+    pub(crate) fn can_reuse_receive_idle_session(
         &self,
         previous: &PeerPolicySessionState,
-        observation_id: &PeerObservationId,
-        offence_identity: &OffenceIdentity,
         peer: &PeerContext,
     ) -> bool {
-        previous.observation_id != *observation_id
-            && previous.observation_id.torrent_hash == observation_id.torrent_hash
-            && previous.offence_identity == *offence_identity
-            && self.is_session_within_decay_window(previous.last_seen_at, peer.observed_at)
-    }
-
-    fn can_carry_over_receive_idle_session(
-        &self,
-        previous: &PeerPolicySessionState,
-        observation_id: &PeerObservationId,
-        offence_identity: &OffenceIdentity,
-        peer: &PeerContext,
-    ) -> bool {
-        self.can_carry_over_policy(previous, observation_id, offence_identity, peer)
-            && self.policy_session_gap(previous, peer) <= self.config.receive_idle.sustain_duration
-    }
-
-    fn can_continue_policy_session(
-        &self,
-        previous: &PeerPolicySessionState,
-        observation_id: &PeerObservationId,
-        offence_identity: &OffenceIdentity,
-        peer: &PeerContext,
-    ) -> bool {
-        previous.observation_id == *observation_id
-            && previous.offence_identity == *offence_identity
-            && peer.observed_at >= previous.last_seen_at
-    }
-
-    fn can_continue_receive_idle_session(
-        &self,
-        previous: &PeerPolicySessionState,
-        observation_id: &PeerObservationId,
-        offence_identity: &OffenceIdentity,
-        peer: &PeerContext,
-    ) -> bool {
-        self.can_continue_policy_session(previous, observation_id, offence_identity, peer)
-            && self.policy_session_gap(previous, peer) <= self.config.receive_idle.sustain_duration
-    }
-
-    fn policy_session_gap(
-        &self,
-        previous: &PeerPolicySessionState,
-        peer: &PeerContext,
-    ) -> Duration {
-        peer.observed_at
-            .duration_since(previous.last_seen_at)
-            .unwrap_or_default()
+        previous.policy_name == RECEIVE_IDLE_POLICY_NAME
+            && previous.offence_identity == self.offence_identity(peer)
+            && peer
+                .observed_at
+                .duration_since(previous.last_seen_at)
+                .is_ok_and(|gap| gap <= self.config.receive_idle.sustain_duration)
+            && (previous.observation_id == self.peer_observation_id(peer)
+                || (previous.observation_id.torrent_hash == peer.torrent.hash
+                    && self
+                        .is_session_within_decay_window(previous.last_seen_at, peer.observed_at)))
     }
 
     fn decay_bad_duration(&self, bad_duration: Duration, elapsed: Duration) -> Duration {
@@ -2148,8 +2083,7 @@ mod tests {
             .evaluate_receive_idle_peer(&seeded_peer_with_uploaded(210, 0), Some(&first.session));
         assert_eq!(second.session.bad_duration, Duration::from_secs(30));
 
-        let mut returned_peer = seeded_peer_with_uploaded(600, 0);
-        returned_peer.first_seen_at = returned_peer.observed_at;
+        let returned_peer = seeded_peer_with_uploaded(600, 0);
         let returned = engine.evaluate_receive_idle_peer(&returned_peer, Some(&second.session));
 
         assert!(!returned.is_bad_sample);
