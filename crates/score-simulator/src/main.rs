@@ -95,13 +95,6 @@ struct LogFields {
     sample_score_risk: Option<f64>,
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct ActiveBanKey {
-    torrent_hash: String,
-    peer_ip: IpAddr,
-    peer_port: u16,
-}
-
 #[derive(Default)]
 struct Summary {
     lines_total: u64,
@@ -119,7 +112,7 @@ struct Summary {
 struct ReplayState {
     sessions: HashMap<SessionKey, PeerSessionState>,
     offences: HashMap<OffenceKey, OffenceHistory>,
-    active_bans: HashMap<ActiveBanKey, SystemTime>,
+    active_bans: HashMap<IpAddr, SystemTime>,
     ban_events: HashMap<SessionKey, u32>,
 }
 
@@ -248,11 +241,7 @@ fn process_fields(
         })
         .unwrap_or(observed_at);
 
-    let has_active_ban = state.active_bans.contains_key(&ActiveBanKey {
-        torrent_hash: fields.torrent_hash.clone(),
-        peer_ip,
-        peer_port: fields.peer_port,
-    });
+    let has_active_ban = state.active_bans.contains_key(&peer_ip);
 
     let peer_context = PeerContext {
         torrent: TorrentScope {
@@ -320,14 +309,7 @@ fn process_fields(
             }
             *state.ban_events.entry(session_key.clone()).or_default() += 1;
             let expires_at = observed_at + decision.ttl;
-            state.active_bans.insert(
-                ActiveBanKey {
-                    torrent_hash: fields.torrent_hash,
-                    peer_ip,
-                    peer_port: fields.peer_port,
-                },
-                expires_at,
-            );
+            state.active_bans.insert(decision.peer_ip, expires_at);
             state.offences.insert(
                 OffenceKey::from_offence_identity(&evaluation.session.offence_identity),
                 OffenceHistory {
@@ -870,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn active_ban_window_suppresses_repeat_bans_for_same_peer() {
+    fn active_ban_window_covers_other_torrents_and_ports_for_the_same_ip() {
         let config = parse_args(vec![
             "--input".into(),
             "dummy".into(),
@@ -897,9 +879,12 @@ mod tests {
         let mut summary = Summary::default();
 
         let replay = Cursor::new(concat!(
-            "{\"timestamp\":\"2026-03-12T10:00:00Z\",\"fields\":{\"message\":\"peer not bannable yet decision\",\"peer_ip\":\"1.2.3.4\",\"peer_port\":51413,\"torrent_hash\":\"abc\",\"observed_at\":\"2026-03-12T10:00:00Z\",\"progress_delta\":0.0,\"average_upload_rate_bps\":0,\"observed_duration_seconds\":300}}\n",
-            "{\"timestamp\":\"2026-03-12T10:01:00Z\",\"fields\":{\"message\":\"peer not bannable yet decision\",\"peer_ip\":\"1.2.3.4\",\"peer_port\":51413,\"torrent_hash\":\"abc\",\"observed_at\":\"2026-03-12T10:01:00Z\",\"progress_delta\":0.0,\"average_upload_rate_bps\":0,\"observed_duration_seconds\":360}}\n",
-            "{\"timestamp\":\"2026-03-12T10:02:00Z\",\"fields\":{\"message\":\"peer not bannable yet decision\",\"peer_ip\":\"1.2.3.4\",\"peer_port\":51413,\"torrent_hash\":\"abc\",\"observed_at\":\"2026-03-12T10:02:00Z\",\"progress_delta\":0.0,\"average_upload_rate_bps\":0,\"observed_duration_seconds\":420}}\n"
+            r#"{"fields":{"message":"peer policy update","peer_ip":"1.2.3.4","peer_port":51413,"torrent_hash":"abc","observed_at":"2026-03-12T10:00:00Z","progress_delta":0.0,"average_upload_rate_bps":0,"observed_duration_seconds":300,"ban_score":1.0,"ban_score_above_threshold_seconds":60}}"#,
+            "\n",
+            r#"{"fields":{"message":"peer policy update","peer_ip":"1.2.3.4","peer_port":51414,"torrent_hash":"def","observed_at":"2026-03-12T10:01:00Z","progress_delta":0.0,"average_upload_rate_bps":0,"observed_duration_seconds":300,"ban_score":1.0,"ban_score_above_threshold_seconds":60}}"#,
+            "\n",
+            r#"{"fields":{"message":"peer policy update","peer_ip":"1.2.3.5","peer_port":51414,"torrent_hash":"def","observed_at":"2026-03-12T10:02:00Z","progress_delta":0.0,"average_upload_rate_bps":0,"observed_duration_seconds":300,"ban_score":1.0,"ban_score_above_threshold_seconds":60}}"#,
+            "\n",
         ));
 
         process_reader(
@@ -912,6 +897,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(summary.simulated_bans, 1);
+        assert_eq!(summary.lines_decision, 3);
+        assert_eq!(summary.simulated_bans, 2);
     }
 }
