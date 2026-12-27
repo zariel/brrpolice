@@ -3016,8 +3016,11 @@ mod tests {
             decay_window: Duration::from_secs(3600),
             ignore_peer_progress_at_or_above: 0.95,
             min_total_seeders: 1,
-            reban_cooldown: Duration::from_secs(1),
             score: crate::config::ScorePolicyConfig {
+                reban_cooldown: Duration::from_secs(1),
+                ban_ladder: BanLadderConfig {
+                    durations: vec![Duration::from_secs(3600)],
+                },
                 target_rate_bps: 1_024,
                 required_progress_delta: 0.01,
                 weight_rate: 0.7,
@@ -3035,9 +3038,7 @@ mod tests {
                 enabled: false,
                 ..crate::config::ReceiveIdlePolicyConfig::default()
             },
-            ban_ladder: BanLadderConfig {
-                durations: vec![Duration::from_secs(3600)],
-            },
+            ..PolicyConfig::default()
         };
         let config = Arc::new(config);
         let qbittorrent = Arc::new(
@@ -3231,8 +3232,11 @@ mod tests {
             decay_window: Duration::from_secs(3600),
             ignore_peer_progress_at_or_above: 0.95,
             min_total_seeders: 1,
-            reban_cooldown: Duration::from_secs(1),
             score: crate::config::ScorePolicyConfig {
+                reban_cooldown: Duration::from_secs(1),
+                ban_ladder: BanLadderConfig {
+                    durations: vec![Duration::from_secs(3600)],
+                },
                 target_rate_bps: 1_024,
                 required_progress_delta: 0.01,
                 weight_rate: 0.7,
@@ -3257,9 +3261,7 @@ mod tests {
                     durations: vec![Duration::from_secs(7200)],
                 },
             },
-            ban_ladder: BanLadderConfig {
-                durations: vec![Duration::from_secs(3600)],
-            },
+            ..PolicyConfig::default()
         };
         let config = Arc::new(config);
         let qbittorrent = Arc::new(
@@ -3813,8 +3815,11 @@ mod tests {
             decay_window: Duration::from_secs(3600),
             ignore_peer_progress_at_or_above: 0.95,
             min_total_seeders: 1,
-            reban_cooldown: Duration::from_secs(1),
             score: crate::config::ScorePolicyConfig {
+                reban_cooldown: Duration::from_secs(1),
+                ban_ladder: BanLadderConfig {
+                    durations: vec![Duration::from_secs(3600)],
+                },
                 target_rate_bps: 1_024,
                 required_progress_delta: 0.01,
                 weight_rate: 0.7,
@@ -3832,9 +3837,7 @@ mod tests {
                 enabled: false,
                 ..crate::config::ReceiveIdlePolicyConfig::default()
             },
-            ban_ladder: BanLadderConfig {
-                durations: vec![Duration::from_secs(3600)],
-            },
+            ..PolicyConfig::default()
         };
         let config = Arc::new(config);
         let qbittorrent = Arc::new(
