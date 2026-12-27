@@ -34,6 +34,11 @@ cases = [
     ),
     ("unknown controller type", ["controller.type=daemonset"], "/controller/type"),
     (
+        "unknown update strategy",
+        ["controller.updateStrategy=OnDelete"],
+        "/controller/updateStrategy",
+    ),
+    (
         "incomplete data source",
         ["persistence.dataSourceRef.kind=Restore"],
         "/persistence/dataSourceRef",

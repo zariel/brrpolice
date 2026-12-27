@@ -24,6 +24,12 @@ fixed at install. To change them, run
 PVC survives `helm uninstall`; delete it yourself to start with an empty
 database.
 
+Set `controller.updateStrategy: Recreate` to use the StatefulSet `Recreate`
+strategy, which needs Kubernetes 1.38 or newer. If chart 0.16.7 or older created
+the StatefulSet, run the same `kubectl delete` command before the upgrade that
+sets `Recreate`. Kubernetes added a default `rollingUpdate` block to that
+StatefulSet and rejects the block next to `Recreate`.
+
 Switching an existing install between `deployment` and `statefulset` does not
 move the data. With a chart-made PVC, the upgrade deletes the old PVC and the
 database in it. Back up the database first, or restore it into the new PVC with
@@ -106,6 +112,7 @@ and `appVersion`. Pull requests validate charts without publishing them.
 | config.logging.level | string | `"info"` | Application log level. |
 | config.qbittorrent.base_url | required | `""` | qBittorrent Web API base URL. |
 | controller.type | string | `"deployment"` | Workload kind, `deployment` or `statefulset`. Read the chart README before switching an existing install. |
+| controller.updateStrategy | string | `"RollingUpdate"` | StatefulSet update strategy, `RollingUpdate` or `Recreate`. `Recreate` needs Kubernetes 1.38 or newer. Read the chart README before switching an existing install. |
 | envFrom | list | `[]` | Environment sources, such as existing Secrets containing BRRPOLICE_* keys. |
 | extraEnv | list | `[]` | Additional environment variables, including Secret key references. |
 | extraVolumeMounts | list | `[]` | Additional container volume mounts. |

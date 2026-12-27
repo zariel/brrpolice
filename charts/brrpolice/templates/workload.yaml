@@ -14,6 +14,8 @@ spec:
   {{- /* The single pod <fullname>-0 is replaced only after the old one has stopped. Parallel lets an upgrade replace a pod that is not Ready. */}}
   serviceName: {{ include "brrpolice.fullname" . }}
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: {{ .Values.controller.updateStrategy }}
   {{- else }}
   # SQLite and enforcement state require non-overlapping writers during upgrades.
   strategy:

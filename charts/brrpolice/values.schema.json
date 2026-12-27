@@ -18,6 +18,12 @@
             "deployment",
             "statefulset"
           ]
+        },
+        "updateStrategy": {
+          "enum": [
+            "RollingUpdate",
+            "Recreate"
+          ]
         }
       },
       "additionalProperties": false

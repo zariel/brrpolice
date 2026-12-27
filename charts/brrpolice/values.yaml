@@ -4,6 +4,8 @@ replicaCount: 1
 controller:
   # -- Workload kind, `deployment` or `statefulset`. Read the chart README before switching an existing install.
   type: deployment
+  # -- StatefulSet update strategy, `RollingUpdate` or `Recreate`. `Recreate` needs Kubernetes 1.38 or newer. Read the chart README before switching an existing install.
+  updateStrategy: RollingUpdate
 
 image:
   # -- Container image repository.
