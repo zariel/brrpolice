@@ -2704,6 +2704,7 @@ mod tests {
             spawn_server(vec![torrents.clone(), peers.clone(), torrents, peers]).await;
 
         let mut config = test_config(&base_url);
+        config.policy.receive_idle.enabled = true;
         config.policy.receive_idle.sustain_duration = Duration::from_secs(300);
         let config = Arc::new(config);
         let qbittorrent = Arc::new(

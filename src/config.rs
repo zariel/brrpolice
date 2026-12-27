@@ -54,75 +54,15 @@ impl AppConfig {
             .add_source(environment_source(env_source))
             .build()
             .with_context(|| format!("failed to load configuration file `{}`", path.display()))?;
+        // An explicit but empty receive-idle ladder table still uses that policy's ladder.
+        let idle_ladder = ReceiveIdlePolicyConfig::default()
+            .ban_ladder
+            .durations
+            .into_iter()
+            .map(|duration| humantime::format_duration(duration).to_string())
+            .collect::<Vec<_>>();
         let raw = Config::builder()
-            .set_default("qbittorrent.base_url", "http://qbittorrent:8080")?
-            .set_default("qbittorrent.username", "")?
-            .set_default("qbittorrent.password_env", "")?
-            .set_default("qbittorrent.api_key", "")?
-            .set_default("qbittorrent.poll_interval", "10s")?
-            .set_default("qbittorrent.request_timeout", "10s")?
-            .set_default("qbittorrent.pool_idle_timeout", "5s")?
-            .set_default("qbittorrent.transient_retries", 10_u32)?
-            .set_default("qbittorrent.ban_list_mode", "shared")?
-            .set_default("policy.new_peer_grace_period", "60s")?
-            .set_default("policy.decay_window", "60m")?
-            .set_default("policy.ignore_peer_progress_at_or_above", 0.95_f64)?
-            .set_default("policy.min_total_seeders", 3_u32)?
-            .set_default("policy.reban_cooldown", "30m")?
-            .set_default("policy.score.enabled", true)?
-            .set_default("policy.score.reban_cooldown", "30m")?
-            .set_default(
-                "policy.score.ban_ladder.durations",
-                vec!["1h", "6h", "24h", "168h"],
-            )?
-            .set_default("policy.score.target_rate_bps", 65_536_u64)?
-            .set_default("policy.score.required_progress_delta", 0.02_f64)?
-            .set_default("policy.score.progress_rate_scale_start", 2.0_f64)?
-            .set_default("policy.score.progress_rate_scale_end", 16.0_f64)?
-            .set_default("policy.score.progress_rate_min_scale", 0.25_f64)?
-            .set_default("policy.score.weight_rate", 0.35_f64)?
-            .set_default("policy.score.weight_progress", 0.65_f64)?
-            .set_default("policy.score.rate_risk_floor", 0.4_f64)?
-            .set_default("policy.score.ban_threshold", 1.6_f64)?
-            .set_default("policy.score.clear_threshold", 0.8_f64)?
-            .set_default("policy.score.sustain_duration", "120s")?
-            .set_default("policy.score.decay_per_second", 0.02_f64)?
-            .set_default("policy.score.min_observation_duration", "2m")?
-            .set_default("policy.score.max_score", 5.0_f64)?
-            .set_default("policy.score.churn.enabled", true)?
-            .set_default("policy.score.churn.reconnect_window", "30m")?
-            .set_default("policy.score.churn.min_reconnects", 2_u32)?
-            .set_default("policy.score.churn.max_amplifier", 1.0_f64)?
-            .set_default("policy.score.churn.decay_per_second", 0.002_f64)?
-            .set_default("policy.receive_idle.enabled", false)?
-            .set_default("policy.receive_idle.min_observation_duration", "3m")?
-            .set_default("policy.receive_idle.sustain_duration", "2m")?
-            .set_default("policy.receive_idle.max_upload_rate_bps", 0_u64)?
-            .set_default("policy.receive_idle.max_uploaded_delta_bytes", 0_u64)?
-            .set_default("policy.receive_idle.reban_cooldown", "10m")?
-            .set_default(
-                "policy.receive_idle.ban_ladder.durations",
-                vec!["10m", "30m", "2h", "6h"],
-            )?
-            .set_default(
-                "policy.ban_ladder.durations",
-                vec!["1h", "6h", "24h", "168h"],
-            )?
-            .set_default("database.path", "/data/brrpolice.sqlite")?
-            .set_default("database.busy_timeout", "5s")?
-            .set_default("retention.enabled", true)?
-            .set_default("retention.prune_interval", "1h")?
-            .set_default("retention.peer_session_max_age", "7d")?
-            .set_default("retention.peer_offence_max_age", "90d")?
-            .set_default("retention.reconciled_ban_max_age", "30d")?
-            .set_default("retention.pending_intent_max_age", "24h")?
-            .set_default("retention.max_rows_per_run", 5_000_u32)?
-            .set_default("retention.vacuum.mode", "incremental")?
-            .set_default("retention.vacuum.incremental_pages", 200_u32)?
-            .set_default("http.host", "0.0.0.0")?
-            .set_default("http.port", 9090_u16)?
-            .set_default("logging.level", "warn")?
-            .set_default("logging.format", "json")?
+            .set_default("policy.receive_idle.ban_ladder.durations", idle_ladder)?
             .add_source(sources.clone())
             .build()?;
         let mut parsed = raw.try_deserialize::<AppConfig>()?;
@@ -542,6 +482,7 @@ fn default_env_filter_expression(level: &str) -> String {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(default)]
 pub struct QbittorrentConfig {
     pub base_url: String,
     pub username: String,
@@ -646,6 +587,7 @@ impl Default for QbittorrentConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct PolicyConfig {
     #[serde(deserialize_with = "deserialize_duration")]
     pub new_peer_grace_period: Duration,
@@ -655,11 +597,8 @@ pub struct PolicyConfig {
     pub min_total_seeders: u32,
     #[serde(deserialize_with = "deserialize_duration")]
     pub reban_cooldown: Duration,
-    #[serde(default)]
     pub score: ScorePolicyConfig,
-    #[serde(default)]
     pub receive_idle: ReceiveIdlePolicyConfig,
-    #[serde(default)]
     pub ban_ladder: BanLadderConfig,
 }
 
@@ -679,11 +618,11 @@ impl Default for PolicyConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ScorePolicyConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_duration")]
     pub reban_cooldown: Duration,
-    #[serde(default)]
     pub ban_ladder: BanLadderConfig,
     pub target_rate_bps: u64,
     pub required_progress_delta: f64,
@@ -701,7 +640,6 @@ pub struct ScorePolicyConfig {
     #[serde(deserialize_with = "deserialize_duration")]
     pub min_observation_duration: Duration,
     pub max_score: f64,
-    #[serde(default)]
     pub churn: ChurnPolicyConfig,
 }
 
@@ -731,6 +669,7 @@ impl Default for ScorePolicyConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ChurnPolicyConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_duration")]
@@ -753,6 +692,7 @@ impl Default for ChurnPolicyConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ReceiveIdlePolicyConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_duration")]
@@ -763,14 +703,13 @@ pub struct ReceiveIdlePolicyConfig {
     pub max_uploaded_delta_bytes: u64,
     #[serde(deserialize_with = "deserialize_duration")]
     pub reban_cooldown: Duration,
-    #[serde(default)]
     pub ban_ladder: BanLadderConfig,
 }
 
 impl Default for ReceiveIdlePolicyConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             min_observation_duration: Duration::from_secs(180),
             sustain_duration: Duration::from_secs(120),
             max_upload_rate_bps: 0,
@@ -789,8 +728,9 @@ impl Default for ReceiveIdlePolicyConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct BanLadderConfig {
-    #[serde(default, deserialize_with = "deserialize_duration_vec")]
+    #[serde(deserialize_with = "deserialize_duration_vec")]
     pub durations: Vec<Duration>,
 }
 
@@ -826,6 +766,7 @@ pub struct FiltersConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct DatabaseConfig {
     pub path: PathBuf,
     #[serde(deserialize_with = "deserialize_duration")]
@@ -842,6 +783,7 @@ impl Default for DatabaseConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct RetentionConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_duration")]
@@ -855,7 +797,6 @@ pub struct RetentionConfig {
     #[serde(deserialize_with = "deserialize_duration")]
     pub pending_intent_max_age: Duration,
     pub max_rows_per_run: u32,
-    #[serde(default)]
     pub vacuum: VacuumConfig,
 }
 
@@ -875,8 +816,8 @@ impl Default for RetentionConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct VacuumConfig {
-    #[serde(default)]
     pub mode: VacuumMode,
     pub incremental_pages: u32,
 }
@@ -908,6 +849,7 @@ impl VacuumMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct HttpConfig {
     pub host: String,
     pub port: u16,
@@ -931,6 +873,7 @@ impl HttpConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
     pub format: String,
@@ -1122,6 +1065,21 @@ mod tests {
                 Duration::from_secs(86_400),
                 Duration::from_secs(604_800)
             ]
+        );
+    }
+
+    #[test]
+    fn empty_receive_idle_ladder_uses_receive_idle_defaults() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(temp_dir.path(), "[policy.receive_idle.ban_ladder]");
+
+        let config = load_test_config(&config_path, HashMap::new()).unwrap();
+
+        assert!(!config.policy.receive_idle.enabled);
+        assert!(!super::ReceiveIdlePolicyConfig::default().enabled);
+        assert_eq!(
+            config.policy.receive_idle.ban_ladder.durations,
+            [600, 1_800, 7_200, 21_600].map(Duration::from_secs)
         );
     }
 
