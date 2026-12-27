@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     backoff::jittered_exponential_backoff,
-    config::{FiltersConfig, QbittorrentConfig, redact_url},
+    config::{BanListMode, FiltersConfig, QbittorrentConfig, redact_url},
     metrics::AppMetrics,
     persistence::ActiveBanRecord,
     types::{PeerObservationId, PeerSnapshot, TorrentPeer, TorrentSummary},
@@ -220,7 +220,7 @@ impl QbittorrentClient {
         let previous_managed_ips = self.managed_banned_ips(active_bans.iter());
         let managed_banned_ips = self.managed_banned_ips(active_bans.iter().chain(bans.iter()));
         // qBittorrent stores a global banned IP list; after applying per-peer ban endpoints,
-        // reconcile that list so we only mutate addresses managed by brrpolice.
+        // reconcile that list according to the configured ban list mode.
         self.sync_banned_ips(&managed_banned_ips, &previous_managed_ips)
             .await
             .with_context(|| "failed to persist managed banned IPs after banning peers")
@@ -665,6 +665,16 @@ impl QbittorrentClient {
         merged_entries.into_iter().collect()
     }
 
+    fn exclusive_banned_ip_entries(&self, managed_banned_ips: &[IpAddr]) -> Vec<String> {
+        managed_banned_ips
+            .iter()
+            .chain(&self.filters.denylist_peer_ips)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     fn parse_banned_ip_entries(&self, body: &str) -> Result<BTreeSet<String>> {
         let preferences: QbPreferences =
             serde_json::from_str(body).context("invalid qbittorrent app preferences payload")?;
@@ -688,14 +698,19 @@ impl QbittorrentClient {
         managed_banned_ips: &[IpAddr],
         previous_managed_ips: &[IpAddr],
     ) -> Result<BanSyncResult> {
-        let existing_entries = self.load_banned_ip_entries().await?;
-        let merged_entries = self.merge_banned_ip_entries(
-            &existing_entries,
-            managed_banned_ips,
-            previous_managed_ips,
-        );
+        let banned_ip_entries = match self.config.ban_list_mode {
+            BanListMode::Shared => {
+                let existing_entries = self.load_banned_ip_entries().await?;
+                self.merge_banned_ip_entries(
+                    &existing_entries,
+                    managed_banned_ips,
+                    previous_managed_ips,
+                )
+            }
+            BanListMode::Exclusive => self.exclusive_banned_ip_entries(managed_banned_ips),
+        };
         let preferences_url = self.set_preferences_url()?;
-        let payload = self.encode_banned_ips_preferences(&merged_entries)?;
+        let payload = self.encode_banned_ips_preferences(&banned_ip_entries)?;
         self.send_authenticated(|| {
             self.client
                 .post(preferences_url.clone())
@@ -909,7 +924,7 @@ mod tests {
 
     use wiremock::{
         Match, Mock, MockServer, Request, Respond, ResponseTemplate,
-        matchers::{body_string_contains, header, method, path, query_param},
+        matchers::{body_string, body_string_contains, header, method, path, query_param},
     };
 
     use super::{
@@ -918,7 +933,7 @@ mod tests {
         TRANSFER_BAN_PEERS_PATH, WEBAPI_VERSION_PATH, parse_peer_key,
     };
     use crate::{
-        config::{FiltersConfig, QbittorrentConfig},
+        config::{BanListMode, FiltersConfig, QbittorrentConfig},
         metrics::AppMetrics,
         persistence::ActiveBanRecord,
         types::{PeerObservationId, TorrentSummary},
@@ -1114,6 +1129,7 @@ mod tests {
             exclude_tags: vec!["skip".to_string()],
             allowlist_peer_ips: vec![],
             allowlist_peer_cidrs: vec![],
+            denylist_peer_ips: vec![],
         });
 
         let filtered = client.filter_in_scope_torrents(vec![
@@ -1495,6 +1511,7 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(10),
                 pool_idle_timeout: std::time::Duration::from_secs(5),
                 transient_retries: 10,
+                ban_list_mode: BanListMode::Shared,
             },
             "secret".to_string(),
             filters,
@@ -1793,6 +1810,7 @@ mod tests {
                 exclude_tags: vec!["skip".to_string()],
                 allowlist_peer_ips: vec![],
                 allowlist_peer_cidrs: vec![],
+                denylist_peer_ips: vec![],
             },
         );
         let torrents = client.list_in_scope_torrents().await.unwrap();
@@ -1936,6 +1954,67 @@ mod tests {
                     "10.0.0.11".parse::<IpAddr>().unwrap(),
                 ],
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn exclusive_mode_replaces_the_banned_ip_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/preferences"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"banned_IPs":"198.51.100.1"}"#),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/transfer/banPeers"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for banned_ips in [
+            "10.0.0.11%5Cn10.0.0.12%5Cn203.0.113.7",
+            "10.0.0.12%5Cn203.0.113.7",
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/v2/app/setPreferences"))
+                .and(body_string(format!(
+                    "json=%7B%22banned_IPs%22%3A%22{banned_ips}%22%7D"
+                )))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let mut client = network_test_client_with_api_key(&server.uri());
+        client.config.ban_list_mode = BanListMode::Exclusive;
+        client.filters.denylist_peer_ips = vec!["203.0.113.7".parse().unwrap()];
+        let active = active_ban("10.0.0.11", 51414, "torrent:def456");
+        let added = active_ban("10.0.0.12", 51416, "torrent:xyz999");
+
+        client
+            .apply_peer_ban(&added, std::slice::from_ref(&active))
+            .await
+            .unwrap();
+        client
+            .reconcile_expired_bans(&[added], &[active])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn exclusive_mode_keeps_a_denylisted_ip_once() {
+        let client = scoped_test_client(FiltersConfig {
+            denylist_peer_ips: vec!["2001:DB8::1".parse().unwrap()],
+            ..FiltersConfig::default()
+        });
+
+        assert_eq!(
+            client.exclusive_banned_ip_entries(&["2001:db8::1".parse().unwrap()]),
+            vec!["2001:db8::1".to_string()]
         );
     }
 
@@ -2346,6 +2425,7 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(5),
                 pool_idle_timeout: std::time::Duration::from_secs(5),
                 transient_retries: 10,
+                ban_list_mode: BanListMode::Shared,
             },
             String::new(),
             FiltersConfig::default(),
@@ -2366,6 +2446,7 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(5),
                 pool_idle_timeout: std::time::Duration::from_secs(5),
                 transient_retries: 10,
+                ban_list_mode: BanListMode::Shared,
             },
             String::new(),
             FiltersConfig::default(),
@@ -2386,6 +2467,7 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(10),
                 pool_idle_timeout: std::time::Duration::from_secs(5),
                 transient_retries: 10,
+                ban_list_mode: BanListMode::Shared,
             },
             "secret".to_string(),
             filters,

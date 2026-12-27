@@ -1755,6 +1755,10 @@ impl ControlLoop {
                 return Err(error);
             }
         };
+        // A retry after a failed intent delete is duplicate-suppressed and returns no active ban.
+        if let Some(active_ban) = stored.active_ban {
+            active_bans.push(active_ban);
+        }
         self.persistence
             .delete_pending_ban_intent(
                 &intent.torrent_hash,
@@ -1764,9 +1768,6 @@ impl ControlLoop {
                 intent.offence_number,
             )
             .await?;
-        if let Some(active_ban) = stored.active_ban {
-            active_bans.push(active_ban);
-        }
         if !stored.duplicate_suppressed {
             self.metrics.record_ban_applied(
                 &intent.policy_name,
@@ -1982,6 +1983,7 @@ fn has_active_ban(
 mod tests {
     use std::{
         collections::VecDeque,
+        net::IpAddr,
         path::PathBuf,
         sync::{
             Arc, Mutex,
@@ -1998,8 +2000,8 @@ mod tests {
 
     use crate::{
         config::{
-            AppConfig, BanLadderConfig, DatabaseConfig, FiltersConfig, HttpConfig, LoggingConfig,
-            PolicyConfig, QbittorrentConfig, RetentionConfig,
+            AppConfig, BanLadderConfig, BanListMode, DatabaseConfig, FiltersConfig, HttpConfig,
+            LoggingConfig, PolicyConfig, QbittorrentConfig, RetentionConfig,
         },
         metrics::AppMetrics,
         persistence::{ActiveBanRecord, PendingBanIntentRecord, Persistence},
@@ -2213,6 +2215,118 @@ mod tests {
         assert_eq!(offences.len(), 1);
         assert_eq!(offences[0].id, Some(offence_id));
         assert!(offences[0].ban_revoked_at.is_some());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_clears_unknown_bans_in_exclusive_mode() {
+        for (denylist, expected_payload) in [
+            (vec![], "json=%7B%22banned_IPs%22%3A%22%22%7D"),
+            (
+                vec!["203.0.113.7".parse().unwrap()],
+                "json=%7B%22banned_IPs%22%3A%22203.0.113.7%22%7D",
+            ),
+        ] {
+            let persistence = Arc::new(test_persistence().await);
+            persistence.run_migrations().await.unwrap();
+
+            let (base_url, server) = spawn_server(vec![ExpectedRequest {
+                method: "POST",
+                path: "/api/v2/app/setPreferences",
+                must_contain: vec![expected_payload],
+                response: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            }])
+            .await;
+
+            let control = exclusive_control_loop(&base_url, denylist, persistence);
+            control.recover_startup_state().await.unwrap();
+
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_keeps_replayed_ban_when_intent_delete_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("brrpolice.sqlite");
+        let persistence = Arc::new(
+            Persistence::connect(&DatabaseConfig {
+                path: path.clone(),
+                busy_timeout: Duration::from_secs(1),
+            })
+            .await
+            .unwrap(),
+        );
+        persistence.run_migrations().await.unwrap();
+        let now = std::time::SystemTime::now();
+        for (peer_ip, age) in [("10.0.0.10", 60), ("10.0.0.11", 30)] {
+            persistence
+                .upsert_pending_ban_intent(&pending_ban_intent(
+                    "abc123",
+                    peer_ip,
+                    51413,
+                    1,
+                    now - Duration::from_secs(age),
+                    now + Duration::from_secs(3600),
+                    "initial failure",
+                ))
+                .await
+                .unwrap();
+        }
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TRIGGER reject_intent_delete
+            BEFORE DELETE ON pending_ban_intents
+            WHEN OLD.peer_ip = '10.0.0.10'
+            BEGIN
+                SELECT RAISE(FAIL, 'intent delete forbidden');
+            END;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let set_preferences = |payload| ExpectedRequest {
+            method: "POST",
+            path: "/api/v2/app/setPreferences",
+            must_contain: vec![payload],
+            response: ok,
+        };
+        let ban_peers = |peer| ExpectedRequest {
+            method: "POST",
+            path: "/api/v2/transfer/banPeers",
+            must_contain: vec![peer],
+            response: ok,
+        };
+        let first_ban_only = "json=%7B%22banned_IPs%22%3A%2210.0.0.10%22%7D";
+        let (base_url, server) = spawn_server(vec![
+            set_preferences("json=%7B%22banned_IPs%22%3A%22%22%7D"),
+            ban_peers("peers=10.0.0.10%3A51413"),
+            set_preferences(first_ban_only),
+            ban_peers("peers=10.0.0.10%3A51413"),
+            set_preferences(first_ban_only),
+            ban_peers("peers=10.0.0.10%3A51413"),
+            set_preferences(first_ban_only),
+            ban_peers("peers=10.0.0.11%3A51413"),
+            set_preferences("json=%7B%22banned_IPs%22%3A%2210.0.0.10%5Cn10.0.0.11%22%7D"),
+        ])
+        .await;
+
+        let control = exclusive_control_loop(&base_url, vec![], persistence.clone());
+        control.recover_startup_state().await.unwrap();
+
+        assert_eq!(persistence.load_active_bans().await.unwrap().len(), 2);
+        assert_eq!(
+            persistence.load_pending_ban_intents().await.unwrap().len(),
+            1
+        );
 
         server.await.unwrap();
     }
@@ -3808,6 +3922,7 @@ mod tests {
                 request_timeout: Duration::from_secs(10),
                 pool_idle_timeout: Duration::from_secs(5),
                 transient_retries: 10,
+                ban_list_mode: BanListMode::Shared,
             },
             policy: PolicyConfig {
                 new_peer_grace_period: Duration::from_secs(300),
@@ -3836,6 +3951,43 @@ mod tests {
                 format: "plain".to_string(),
             },
         }
+    }
+
+    fn exclusive_control_loop(
+        base_url: &str,
+        denylist_peer_ips: Vec<IpAddr>,
+        persistence: Arc<Persistence>,
+    ) -> ControlLoop {
+        let metrics = Arc::new(AppMetrics::new());
+        let state = Arc::new(ServiceState::new());
+        state.mark_database_ready();
+        state.mark_qbittorrent_ready();
+
+        let mut config = test_config(base_url);
+        config.qbittorrent.ban_list_mode = BanListMode::Exclusive;
+        config.filters.denylist_peer_ips = denylist_peer_ips;
+        let config = Arc::new(config);
+        let qbittorrent = Arc::new(
+            crate::qbittorrent::QbittorrentClient::new(
+                config.qbittorrent.clone(),
+                "secret".to_string(),
+                config.filters.clone(),
+                config.policy.min_total_seeders,
+                metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(PolicyEngine::new(config.policy.clone(), &config.filters));
+        let (_, shutdown_rx) = watch::channel(false);
+        ControlLoop::new(
+            config,
+            persistence,
+            qbittorrent,
+            policy,
+            state,
+            metrics,
+            shutdown_rx,
+        )
     }
 
     async fn test_persistence() -> Persistence {

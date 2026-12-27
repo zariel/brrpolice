@@ -19,6 +19,7 @@
 - Ban duration increases by offence count using a configurable ban ladder.
 - Independent policies keep separate state and offence history. If multiple policies nominate the same IP in one poll, brrpolice records each offence but applies only the longest selected qBittorrent ban for that IP.
 - Expired bans are reconciled so qBittorrent and the database stay consistent.
+- By default, bans that brrpolice did not create stay in qBittorrent. See [Ban List Ownership](#ban-list-ownership).
 - Policy logic overview: [`docs/policy-engine.md`](docs/policy-engine.md).
 
 ## Requirements
@@ -123,6 +124,16 @@ qBittorrent auth rule:
 | `qbittorrent.request_timeout` | `BRRPOLICE_QBITTORRENT__REQUEST_TIMEOUT` | `10s` | Timeout per qBittorrent API request. Must be `<= poll_interval`. |
 | `qbittorrent.pool_idle_timeout` | `BRRPOLICE_QBITTORRENT__POOL_IDLE_TIMEOUT` | `5s` | Maximum idle lifetime for pooled qBittorrent HTTP connections before closing and reopening. |
 | `qbittorrent.transient_retries` | `BRRPOLICE_QBITTORRENT__TRANSIENT_RETRIES` | `10` | Retries for transient qBittorrent request failures (connection resets, timeouts, and retryable HTTP status). |
+| `qbittorrent.ban_list_mode` | `BRRPOLICE_QBITTORRENT__BAN_LIST_MODE` | `shared` | Owner of the qBittorrent ban list (`shared` or `exclusive`). See [Ban List Ownership](#ban-list-ownership). |
+
+#### Ban List Ownership
+
+qBittorrent stores banned IPs without an owner or an expiry time, so brrpolice tracks its own bans in SQLite.
+
+- `shared`: brrpolice changes only its own bans and keeps all other entries. If the database is lost, the bans that were active stay in qBittorrent until you remove them.
+- `exclusive`: brrpolice replaces the whole list with its active bans and `filters.denylist_peer_ips`. It does this at startup and each time it adds or expires a ban. If the database is lost, the next startup removes the old bans.
+
+Before you enable `exclusive`, copy the bans that you want to keep to `filters.denylist_peer_ips`. brrpolice deletes all other entries. If another tool or a person also edits the ban list, use `shared`.
 
 ### Policy Settings
 
@@ -203,6 +214,7 @@ durations = ["10m", "30m", "2h", "6h"]
 | `filters.exclude_tags` | `BRRPOLICE_FILTERS__EXCLUDE_TAGS` | `[]` | Deny-list of torrent tags. Excludes are applied before includes. |
 | `filters.allowlist_peer_ips` | `BRRPOLICE_FILTERS__ALLOWLIST_PEER_IPS` | `[]` | Peer IPs that are never banned. |
 | `filters.allowlist_peer_cidrs` | `BRRPOLICE_FILTERS__ALLOWLIST_PEER_CIDRS` | `[]` | Peer CIDR ranges that are never banned. |
+| `filters.denylist_peer_ips` | `BRRPOLICE_FILTERS__DENYLIST_PEER_IPS` | `[]` | Peer IPs that are always banned, even when an allowlist contains them. Can only be set when `qbittorrent.ban_list_mode` is `exclusive`. |
 
 ### Retention Settings
 

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use config::{Config, Environment, File, FileFormat, Map};
 use humantime::parse_duration;
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, de::IntoDeserializer};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +58,7 @@ impl AppConfig {
             .set_default("qbittorrent.request_timeout", "10s")?
             .set_default("qbittorrent.pool_idle_timeout", "5s")?
             .set_default("qbittorrent.transient_retries", 10_u32)?
+            .set_default("qbittorrent.ban_list_mode", "shared")?
             .set_default("policy.new_peer_grace_period", "60s")?
             .set_default("policy.decay_window", "60m")?
             .set_default("policy.ignore_peer_progress_at_or_above", 0.95_f64)?
@@ -161,6 +162,7 @@ impl AppConfig {
                 "qb.request_timeout={}\n",
                 "qb.pool_idle_timeout={}\n",
                 "qb.transient_retries={}\n",
+                "qb.ban_list_mode={}\n",
                 "policy.new_peer_grace_period={}\n",
                 "policy.decay_window={}\n",
                 "policy.ignore_peer_progress_at_or_above={:.6}\n",
@@ -202,6 +204,7 @@ impl AppConfig {
                 "filters.exclude_tags={}\n",
                 "filters.allowlist_peer_ips={}\n",
                 "filters.allowlist_peer_cidrs={}\n",
+                "filters.denylist_peer_ips={}\n",
                 "database.path={}\n",
                 "database.busy_timeout={}\n",
                 "retention.enabled={}\n",
@@ -224,6 +227,7 @@ impl AppConfig {
             self.qbittorrent.request_timeout.as_secs(),
             self.qbittorrent.pool_idle_timeout.as_secs(),
             self.qbittorrent.transient_retries,
+            self.qbittorrent.ban_list_mode.as_str(),
             self.policy.new_peer_grace_period.as_secs(),
             self.policy.decay_window.as_secs(),
             self.policy.ignore_peer_progress_at_or_above,
@@ -285,6 +289,12 @@ impl AppConfig {
             join(&self.filters.exclude_tags),
             join(&self.filters.allowlist_peer_ips),
             join(&self.filters.allowlist_peer_cidrs),
+            self.filters
+                .denylist_peer_ips
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
             self.database.path.display(),
             self.database.busy_timeout.as_secs(),
             self.retention.enabled,
@@ -505,6 +515,13 @@ impl AppConfig {
         }
         require_positive_duration(self.database.busy_timeout, "database.busy_timeout")?;
         validate_ip_allowlists(&self.filters)?;
+        if self.qbittorrent.ban_list_mode == BanListMode::Shared
+            && !self.filters.denylist_peer_ips.is_empty()
+        {
+            bail!(
+                "filters.denylist_peer_ips can only be set when qbittorrent.ban_list_mode is `exclusive`"
+            );
+        }
         validate_logging_format(&self.logging.format)?;
 
         Ok(())
@@ -530,6 +547,25 @@ pub struct QbittorrentConfig {
     #[serde(deserialize_with = "deserialize_duration")]
     pub pool_idle_timeout: Duration,
     pub transient_retries: u32,
+    #[serde(deserialize_with = "deserialize_ban_list_mode")]
+    pub ban_list_mode: BanListMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BanListMode {
+    #[default]
+    Shared,
+    Exclusive,
+}
+
+impl BanListMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Exclusive => "exclusive",
+        }
+    }
 }
 
 const REDACTED: &str = "<redacted>";
@@ -562,6 +598,7 @@ impl std::fmt::Debug for QbittorrentConfig {
             .field("request_timeout", &self.request_timeout)
             .field("pool_idle_timeout", &self.pool_idle_timeout)
             .field("transient_retries", &self.transient_retries)
+            .field("ban_list_mode", &self.ban_list_mode)
             .finish()
     }
 }
@@ -596,6 +633,7 @@ impl Default for QbittorrentConfig {
             request_timeout: Duration::from_secs(10),
             pool_idle_timeout: Duration::from_secs(5),
             transient_retries: 10,
+            ban_list_mode: BanListMode::Shared,
         }
     }
 }
@@ -830,6 +868,8 @@ pub struct FiltersConfig {
     pub allowlist_peer_ips: Vec<String>,
     #[serde(default)]
     pub allowlist_peer_cidrs: Vec<String>,
+    #[serde(default)]
+    pub denylist_peer_ips: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -960,6 +1000,15 @@ where
     parse_duration(raw.trim()).map_err(serde::de::Error::custom)
 }
 
+// `config` reads a table such as `{ exclusive = false }` as the enum variant `exclusive`.
+fn deserialize_ban_list_mode<'de, D>(deserializer: D) -> Result<BanListMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    BanListMode::deserialize(raw.into_deserializer())
+}
+
 fn deserialize_duration_vec<'de, D>(deserializer: D) -> Result<Vec<Duration>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -995,6 +1044,7 @@ fn environment_source(source: Option<Map<String, String>>) -> Environment {
         "filters.exclude_tags",
         "filters.allowlist_peer_ips",
         "filters.allowlist_peer_cidrs",
+        "filters.denylist_peer_ips",
     ] {
         env = env.with_list_parse_key(key);
     }
@@ -1080,12 +1130,13 @@ mod tests {
     use std::{
         collections::HashMap,
         fs,
+        net::IpAddr,
         path::{Path, PathBuf},
         sync::{Mutex, OnceLock},
         time::Duration,
     };
 
-    use super::{AppConfig, QbittorrentConfig};
+    use super::{AppConfig, BanListMode, QbittorrentConfig};
     use tempfile::tempdir;
 
     #[test]
@@ -1103,6 +1154,8 @@ mod tests {
         assert_eq!(config.qbittorrent.poll_interval, Duration::from_secs(10));
         assert_eq!(config.qbittorrent.pool_idle_timeout, Duration::from_secs(5));
         assert_eq!(config.qbittorrent.transient_retries, 10);
+        assert_eq!(config.qbittorrent.ban_list_mode, BanListMode::Shared);
+        assert!(config.filters.denylist_peer_ips.is_empty());
         assert_eq!(config.logging.level, "warn");
         assert!(config.retention.enabled);
         assert_eq!(config.retention.prune_interval, Duration::from_secs(3_600));
@@ -1582,6 +1635,124 @@ allowlist_peer_cidrs = ["10.0.0.0/99"]
 
         let error = load_test_config(&config_path, HashMap::new()).unwrap_err();
         assert!(error.to_string().contains("invalid allowlisted peer CIDR"));
+    }
+
+    #[test]
+    fn loads_exclusive_ban_list_from_file() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(
+            temp_dir.path(),
+            r#"
+[qbittorrent]
+ban_list_mode = "exclusive"
+
+[filters]
+denylist_peer_ips = ["203.0.113.7", "2001:DB8::1"]
+"#,
+        );
+
+        let config = load_test_config(&config_path, HashMap::new()).unwrap();
+
+        assert_eq!(config.qbittorrent.ban_list_mode, BanListMode::Exclusive);
+        assert_eq!(
+            config.filters.denylist_peer_ips,
+            vec![
+                "203.0.113.7".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn environment_can_set_exclusive_ban_list() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(temp_dir.path(), "");
+
+        let config = load_test_config(
+            &config_path,
+            HashMap::from([
+                (
+                    "BRRPOLICE_QBITTORRENT__BAN_LIST_MODE".to_string(),
+                    "exclusive".to_string(),
+                ),
+                (
+                    "BRRPOLICE_FILTERS__DENYLIST_PEER_IPS".to_string(),
+                    "203.0.113.7,203.0.113.8".to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(config.qbittorrent.ban_list_mode, BanListMode::Exclusive);
+        assert_eq!(
+            config.filters.denylist_peer_ips,
+            vec![
+                "203.0.113.7".parse::<IpAddr>().unwrap(),
+                "203.0.113.8".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_ban_list_mode_that_is_not_a_string() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(
+            temp_dir.path(),
+            r#"
+[qbittorrent]
+ban_list_mode = { exclusive = false }
+"#,
+        );
+        assert!(load_test_config(&config_path, HashMap::new()).is_err());
+
+        let config_path = write_config(temp_dir.path(), "");
+        assert!(
+            load_test_config(
+                &config_path,
+                HashMap::from([(
+                    "BRRPOLICE_QBITTORRENT__BAN_LIST_MODE__EXCLUSIVE".to_string(),
+                    "false".to_string(),
+                )]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_denylist_in_shared_ban_list_mode() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(
+            temp_dir.path(),
+            r#"
+[filters]
+denylist_peer_ips = ["203.0.113.7"]
+"#,
+        );
+
+        let error = load_test_config(&config_path, HashMap::new()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("filters.denylist_peer_ips can only be set")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_denylist_ip() {
+        let temp_dir = tempdir().unwrap();
+        let config_path = write_config(
+            temp_dir.path(),
+            r#"
+[qbittorrent]
+ban_list_mode = "exclusive"
+
+[filters]
+denylist_peer_ips = ["203.0.113.0/24"]
+"#,
+        );
+
+        let error = load_test_config(&config_path, HashMap::new()).unwrap_err();
+        assert!(format!("{error:?}").contains("denylist_peer_ips"));
     }
 
     #[test]

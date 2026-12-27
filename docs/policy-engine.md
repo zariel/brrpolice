@@ -109,6 +109,8 @@ On startup, `brrpolice` loads persisted peer sessions, active bans, and pending 
 
 Expired bans are reconciled and marked in storage so local state and qBittorrent remain consistent over time.
 
+`qbittorrent.ban_list_mode` sets which qBittorrent bans this changes. In `shared` mode, entries that are not in storage stay. In `exclusive` mode, the list always becomes the active bans plus `filters.denylist_peer_ips`.
+
 ## Retention prune scheduling
 
 Retention pruning currently runs inside the control loop. This is intentional because SQLite writes are serialized (`max_connections=1`), so a separate thread/task would not add write concurrency today and would add coordination complexity.
