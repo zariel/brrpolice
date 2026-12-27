@@ -424,7 +424,8 @@ impl Persistence {
 
     #[cfg(test)]
     pub async fn upsert_active_ban(&self, ban: &ActiveBanRecord) -> Result<()> {
-        upsert_active_ban_exec(&self.pool, ban).await
+        upsert_active_ban_exec(&self.pool, ban).await?;
+        Ok(())
     }
 
     pub async fn load_active_bans(&self) -> Result<Vec<ActiveBanRecord>> {
@@ -542,27 +543,9 @@ impl Persistence {
             ban_expires_at: enforced_at + decision.ttl,
             ban_revoked_at: None,
         };
-        let offence_id = insert_peer_offence_exec(&mut *tx, &offence).await?;
-
-        let active_ban = ActiveBanRecord {
-            peer_ip: decision.peer_ip,
-            peer_port: decision.peer_port,
-            scope: format!("torrent:{}", updated_session.observation_id.torrent_hash),
-            offence_number: decision.offence_number,
-            reason: decision.reason_code.clone(),
-            created_at: enforced_at,
-            expires_at: enforced_at + decision.ttl,
-            reconciled_at: None,
-        };
-        upsert_active_ban_exec(&mut *tx, &active_ban).await?;
-
+        let result = record_offence_and_active_ban(&mut tx, &offence).await?;
         tx.commit().await?;
-
-        Ok(EnforcementWriteResult {
-            duplicate_suppressed: false,
-            offence_id: Some(offence_id),
-            active_ban: Some(active_ban),
-        })
+        Ok(result)
     }
 
     pub async fn record_policy_ban_enforcement(
@@ -608,27 +591,9 @@ impl Persistence {
             ban_expires_at: enforced_at + decision.ttl,
             ban_revoked_at: None,
         };
-        let offence_id = insert_peer_offence_exec(&mut *tx, &offence).await?;
-
-        let active_ban = ActiveBanRecord {
-            peer_ip: decision.peer_ip,
-            peer_port: decision.peer_port,
-            scope: format!("torrent:{}", updated_session.observation_id.torrent_hash),
-            offence_number: decision.offence_number,
-            reason: decision.reason_code.clone(),
-            created_at: enforced_at,
-            expires_at: enforced_at + decision.ttl,
-            reconciled_at: None,
-        };
-        upsert_active_ban_exec(&mut *tx, &active_ban).await?;
-
+        let result = record_offence_and_active_ban(&mut tx, &offence).await?;
         tx.commit().await?;
-
-        Ok(EnforcementWriteResult {
-            duplicate_suppressed: false,
-            offence_id: Some(offence_id),
-            active_ban: Some(active_ban),
-        })
+        Ok(result)
     }
 
     pub async fn load_recovery_snapshot(&self) -> Result<RecoverySnapshot> {
@@ -1704,11 +1669,37 @@ where
     rows.into_iter().map(decode_active_ban).collect()
 }
 
-async fn upsert_active_ban_exec<'e, E>(executor: E, ban: &ActiveBanRecord) -> Result<()>
+async fn record_offence_and_active_ban(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    offence: &PeerOffenceRecord,
+) -> Result<EnforcementWriteResult> {
+    let offence_id = insert_peer_offence_exec(&mut **tx, offence).await?;
+    let active_ban = ActiveBanRecord {
+        peer_ip: offence.peer_ip,
+        peer_port: offence.peer_port,
+        scope: format!("torrent:{}", offence.torrent_hash),
+        offence_number: offence.offence_number,
+        reason: offence.reason_code.clone(),
+        created_at: offence.banned_at,
+        expires_at: offence.ban_expires_at,
+        reconciled_at: None,
+    };
+    let updated = upsert_active_ban_exec(&mut **tx, &active_ban).await?;
+
+    Ok(EnforcementWriteResult {
+        duplicate_suppressed: false,
+        offence_id: Some(offence_id),
+        active_ban: updated.then_some(active_ban),
+    })
+}
+
+async fn upsert_active_ban_exec<'e, E>(executor: E, ban: &ActiveBanRecord) -> Result<bool>
 where
     E: Executor<'e, Database = sqlx::Sqlite>,
 {
-    sqlx::query(
+    // One row represents the endpoint and scope across policies. Replay can arrive
+    // in any order, so an unreconciled ban keeps the latest expiry.
+    let result = sqlx::query(
         r#"
         INSERT INTO active_bans (
             peer_ip,
@@ -1726,6 +1717,8 @@ where
             created_at = excluded.created_at,
             expires_at = excluded.expires_at,
             reconciled_at = excluded.reconciled_at
+        WHERE active_bans.reconciled_at IS NOT NULL
+           OR excluded.expires_at >= active_bans.expires_at
         "#,
     )
     .bind(ban.peer_ip.to_string())
@@ -1739,7 +1732,7 @@ where
     .execute(executor)
     .await?;
 
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
 async fn load_pending_ban_intents_exec<'e, E>(executor: E) -> Result<Vec<PendingBanIntentRecord>>
@@ -2288,6 +2281,50 @@ mod tests {
         assert_eq!(offences.len(), 1);
         assert_eq!(offences[0].offence_number, 2);
         assert_eq!(offences[0].progress_delta_per_mille, 1);
+    }
+
+    #[tokio::test]
+    async fn shorter_policy_ban_preserves_later_expiry_for_same_endpoint() {
+        let persistence = test_persistence().await;
+        persistence.run_migrations().await.unwrap();
+        let enforced_at = UNIX_EPOCH + Duration::from_secs(900);
+        let score_ban = sample_ban_decision();
+        persistence
+            .record_ban_enforcement(&pending_ban_evaluation(), &score_ban, enforced_at)
+            .await
+            .unwrap();
+
+        let idle_ban = BanDecision {
+            ttl: Duration::from_secs(600),
+            reason_code: "receive_idle".to_string(),
+            ..score_ban.clone()
+        };
+        let idle = crate::types::PeerPolicyEvaluation {
+            session: sample_peer_policy_session(),
+            sample_duration: Duration::from_secs(60),
+            uploaded_delta_bytes: Some(0),
+            is_bad_sample: true,
+            is_bannable: true,
+        };
+        persistence
+            .record_policy_ban_enforcement(&idle, &idle_ban, enforced_at + Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let bans = persistence.load_active_bans().await.unwrap();
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].expires_at, UNIX_EPOCH + Duration::from_secs(4_500));
+        assert_eq!(bans[0].reason, score_ban.reason_code);
+        let offences = persistence
+            .load_peer_offences_by_ip(score_ban.peer_ip)
+            .await
+            .unwrap();
+        assert_eq!(offences.len(), 2);
+        assert!(
+            offences
+                .iter()
+                .any(|offence| offence.reason_code == "receive_idle")
+        );
     }
 
     #[tokio::test]
