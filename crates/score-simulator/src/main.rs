@@ -499,7 +499,7 @@ fn print_summary(config: &SimulatorConfig, summary: &Summary, state: &ReplayStat
         config.policy.score.sustain_duration.as_secs(),
         config.policy.score.decay_per_second,
         config.policy.score.min_observation_duration.as_secs(),
-        config.policy.reban_cooldown.as_secs(),
+        config.policy.score.reban_cooldown.as_secs(),
         config.policy.score.churn.enabled,
         config.policy.score.churn.reconnect_window.as_secs(),
         config.policy.score.churn.min_reconnects,
@@ -616,7 +616,7 @@ fn parse_args(args: Vec<String>) -> Result<SimulatorConfig> {
                     Duration::from_secs(parse_u64_arg(&mut iter, "--min-observation-seconds")?);
             }
             "--reban-cooldown-seconds" => {
-                config.policy.reban_cooldown =
+                config.policy.score.reban_cooldown =
                     Duration::from_secs(parse_u64_arg(&mut iter, "--reban-cooldown-seconds")?);
             }
             "--churn-enabled" => {

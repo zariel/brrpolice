@@ -30,8 +30,7 @@ pub const RECEIVE_IDLE_POLICY_NAME: &str = "receive_idle";
 const RECEIVE_IDLE_REASON_CODE: &str = "receive_idle";
 
 impl PolicyEngine {
-    pub fn new(mut config: PolicyConfig, filters: &FiltersConfig) -> Self {
-        config.apply_legacy_score_aliases();
+    pub fn new(config: PolicyConfig, filters: &FiltersConfig) -> Self {
         let allowlisted_ips = filters
             .allowlist_peer_ips
             .iter()
@@ -1442,8 +1441,10 @@ mod tests {
     fn returns_reban_cooldown_when_previous_ban_expired_recently() {
         let config = PolicyConfig {
             new_peer_grace_period: Duration::from_secs(1),
-            reban_cooldown: Duration::from_secs(300),
-            score: score_policy_for_tests(60, 30, 0.01),
+            score: ScorePolicyConfig {
+                reban_cooldown: Duration::from_secs(300),
+                ..score_policy_for_tests(60, 30, 0.01)
+            },
             ..PolicyConfig::default()
         };
         let engine = PolicyEngine::new(config, &FiltersConfig::default());
@@ -1500,9 +1501,11 @@ mod tests {
     fn selects_first_ban_ladder_rung_for_first_offence() {
         let config = PolicyConfig {
             new_peer_grace_period: Duration::from_secs(1),
-            score: score_policy_for_tests(60, 30, 0.01),
-            ban_ladder: BanLadderConfig {
-                durations: vec![Duration::from_secs(300), Duration::from_secs(600)],
+            score: ScorePolicyConfig {
+                ban_ladder: BanLadderConfig {
+                    durations: vec![Duration::from_secs(300), Duration::from_secs(600)],
+                },
+                ..score_policy_for_tests(60, 30, 0.01)
             },
             ..PolicyConfig::default()
         };
@@ -1523,9 +1526,11 @@ mod tests {
     fn caps_ban_ladder_at_last_rung_for_high_offence_counts() {
         let config = PolicyConfig {
             new_peer_grace_period: Duration::from_secs(1),
-            score: score_policy_for_tests(60, 30, 0.01),
-            ban_ladder: BanLadderConfig {
-                durations: vec![Duration::from_secs(300), Duration::from_secs(600)],
+            score: ScorePolicyConfig {
+                ban_ladder: BanLadderConfig {
+                    durations: vec![Duration::from_secs(300), Duration::from_secs(600)],
+                },
+                ..score_policy_for_tests(60, 30, 0.01)
             },
             ..PolicyConfig::default()
         };
@@ -1594,10 +1599,10 @@ mod tests {
     fn allows_new_ban_after_peer_leaves_bannable_state() {
         let mut score = score_policy_for_tests(60, 30, 0.01);
         score.decay_per_second = 0.01;
+        score.reban_cooldown = Duration::from_secs(30);
         let config = PolicyConfig {
             new_peer_grace_period: Duration::from_secs(1),
             decay_window: Duration::from_secs(60),
-            reban_cooldown: Duration::from_secs(30),
             score,
             ..PolicyConfig::default()
         };

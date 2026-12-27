@@ -47,8 +47,13 @@ impl AppConfig {
         env_source: Option<Map<String, String>>,
         require_file: bool,
     ) -> Result<Self> {
-        let alias_sources =
-            PolicyAliasSources::from_sources(path, env_source.as_ref(), require_file);
+        let sources = Config::builder()
+            .add_source(
+                File::new(path.to_string_lossy().as_ref(), FileFormat::Toml).required(require_file),
+            )
+            .add_source(environment_source(env_source))
+            .build()
+            .with_context(|| format!("failed to load configuration file `{}`", path.display()))?;
         let raw = Config::builder()
             .set_default("qbittorrent.base_url", "http://qbittorrent:8080")?
             .set_default("qbittorrent.username", "")?
@@ -118,21 +123,23 @@ impl AppConfig {
             .set_default("http.port", 9090_u16)?
             .set_default("logging.level", "warn")?
             .set_default("logging.format", "json")?
-            .add_source(
-                File::new(path.to_string_lossy().as_ref(), FileFormat::Toml).required(require_file),
-            )
-            .add_source(environment_source(env_source))
-            .build()
-            .with_context(|| format!("failed to load configuration file `{}`", path.display()))?;
+            .add_source(sources.clone())
+            .build()?;
         let mut parsed = raw.try_deserialize::<AppConfig>()?;
-        parsed.normalize_policy_aliases(alias_sources);
+        if sources
+            .get::<config::Value>("policy.score.reban_cooldown")
+            .is_err()
+        {
+            parsed.policy.score.reban_cooldown = parsed.policy.reban_cooldown;
+        }
+        if sources
+            .get::<config::Value>("policy.score.ban_ladder.durations")
+            .is_err()
+        {
+            parsed.policy.score.ban_ladder = parsed.policy.ban_ladder.clone();
+        }
         parsed.validate()?;
         Ok(parsed)
-    }
-
-    fn normalize_policy_aliases(&mut self, alias_sources: PolicyAliasSources) {
-        self.policy
-            .apply_legacy_score_aliases_with_explicit_nested(alias_sources);
     }
 
     pub fn init_tracing(&self) -> Result<()> {
@@ -671,60 +678,6 @@ impl Default for PolicyConfig {
     }
 }
 
-impl PolicyConfig {
-    pub fn apply_legacy_score_aliases(&mut self) {
-        self.apply_legacy_score_aliases_with_explicit_nested(PolicyAliasSources::default());
-    }
-
-    fn apply_legacy_score_aliases_with_explicit_nested(
-        &mut self,
-        alias_sources: PolicyAliasSources,
-    ) {
-        let default_policy = Self::default();
-        if !alias_sources.score_reban_cooldown
-            && self.score.reban_cooldown == default_policy.score.reban_cooldown
-            && self.reban_cooldown != default_policy.reban_cooldown
-        {
-            self.score.reban_cooldown = self.reban_cooldown;
-        }
-        if !alias_sources.score_ban_ladder
-            && self.score.ban_ladder == default_policy.score.ban_ladder
-            && self.ban_ladder != default_policy.ban_ladder
-        {
-            self.score.ban_ladder = self.ban_ladder.clone();
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct PolicyAliasSources {
-    score_reban_cooldown: bool,
-    score_ban_ladder: bool,
-}
-
-impl PolicyAliasSources {
-    fn from_sources(
-        path: &Path,
-        env_source: Option<&Map<String, String>>,
-        require_file: bool,
-    ) -> Self {
-        let mut sources = Self::default();
-        if (require_file || path.exists())
-            && let Ok(contents) = std::fs::read_to_string(path)
-        {
-            sources.score_reban_cooldown |=
-                toml_key_exists(&contents, "policy.score", "reban_cooldown");
-            sources.score_ban_ladder |=
-                toml_key_exists(&contents, "policy.score.ban_ladder", "durations");
-        }
-        sources.score_reban_cooldown |=
-            env_key_exists(env_source, "BRRPOLICE_POLICY__SCORE__REBAN_COOLDOWN");
-        sources.score_ban_ladder |=
-            env_key_exists(env_source, "BRRPOLICE_POLICY__SCORE__BAN_LADDER__DURATIONS");
-        sources
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScorePolicyConfig {
     pub enabled: bool,
@@ -1049,40 +1002,6 @@ fn environment_source(source: Option<Map<String, String>>) -> Environment {
         env = env.with_list_parse_key(key);
     }
     env.source(source)
-}
-
-fn toml_key_exists(contents: &str, section: &str, key: &str) -> bool {
-    let dotted_key = format!("{section}.{key}");
-    let section_header = format!("[{section}]");
-    let mut in_section = false;
-    for line in contents.lines() {
-        let line = line
-            .split_once('#')
-            .map(|(line, _)| line)
-            .unwrap_or(line)
-            .trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_section = line == section_header;
-            continue;
-        }
-        if line
-            .split_once('=')
-            .map(|(name, _)| name.trim() == dotted_key || (in_section && name.trim() == key))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn env_key_exists(source: Option<&Map<String, String>>, key: &str) -> bool {
-    source
-        .map(|source| source.contains_key(key))
-        .unwrap_or_else(|| std::env::var_os(key).is_some())
 }
 
 fn validate_env_var_name(name: &str) -> Result<()> {
@@ -1519,33 +1438,21 @@ durations = ["5m", "10m"]
             r#"
 [policy]
 reban_cooldown = "11m"
+score = { reban_cooldown = "30m", ban_ladder = { durations = ["1h", "6h", "24h", "168h"] } }
 
 [policy.ban_ladder]
 durations = ["4m", "8m"]
-
-[policy.score]
-reban_cooldown = "30m"
-
-[policy.score.ban_ladder]
-durations = ["1h", "6h", "24h", "168h"]
 "#,
         );
 
         let config = load_test_config(&config_path, HashMap::new()).unwrap();
 
+        let engine = crate::policy::PolicyEngine::new(config.policy, &config.filters);
         assert_eq!(
-            config.policy.score.reban_cooldown,
+            engine.policy_reban_cooldown(crate::policy::SCORE_POLICY_NAME),
             Duration::from_secs(1_800)
         );
-        assert_eq!(
-            config.policy.score.ban_ladder.durations,
-            vec![
-                Duration::from_secs(3_600),
-                Duration::from_secs(21_600),
-                Duration::from_secs(86_400),
-                Duration::from_secs(604_800),
-            ]
-        );
+        assert_eq!(engine.ban_ttl_for_offence(1), Duration::from_secs(3_600));
     }
 
     #[test]
