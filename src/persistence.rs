@@ -16,6 +16,7 @@ use sqlx::{
     Executor, Row, SqlitePool, sqlite::SqliteConnectOptions, sqlite::SqliteJournalMode,
     sqlite::SqlitePoolOptions,
 };
+use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::{
@@ -61,6 +62,12 @@ pub struct ActiveBanRecord {
     pub created_at: SystemTime,
     pub expires_at: SystemTime,
     pub reconciled_at: Option<SystemTime>,
+}
+
+impl ActiveBanRecord {
+    pub(crate) fn is_active_at(&self, at: SystemTime) -> bool {
+        self.reconciled_at.is_none() && self.expires_at > at
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +131,7 @@ pub struct RetentionPruneResult {
 
 #[derive(Clone)]
 pub struct Persistence {
+    pub(crate) ban_mutation_lock: Arc<Mutex<()>>,
     database_path: Option<PathBuf>,
     pool: SqlitePool,
     migrations_succeeded: Arc<AtomicBool>,
@@ -162,6 +170,7 @@ impl Persistence {
         Ok(Self {
             database_path: (config.path != Path::new(":memory:")).then(|| config.path.clone()),
             pool,
+            ban_mutation_lock: Arc::default(),
             migrations_succeeded: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -432,55 +441,54 @@ impl Persistence {
         load_active_bans_exec(&self.pool).await
     }
 
-    pub async fn list_expired_active_bans(
+    pub(crate) async fn reconcile_active_bans(
         &self,
-        as_of: SystemTime,
-    ) -> Result<Vec<ActiveBanRecord>> {
-        let rows = sqlx::query_as::<_, ActiveBanRow>(
-            r#"
-            SELECT
-                peer_ip,
-                peer_port,
-                scope,
-                offence_number,
-                reason,
-                created_at,
-                expires_at,
-                reconciled_at
-            FROM active_bans
-            WHERE expires_at <= ? AND reconciled_at IS NULL
-            ORDER BY expires_at, peer_ip, peer_port, scope
-            "#,
-        )
-        .bind(format_system_time(as_of))
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.into_iter().map(decode_active_ban).collect()
-    }
-
-    pub async fn mark_active_ban_reconciled(
-        &self,
-        peer_ip: IpAddr,
-        peer_port: u16,
-        scope: &str,
+        bans: &[ActiveBanRecord],
         reconciled_at: SystemTime,
-    ) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            UPDATE active_bans
-            SET reconciled_at = ?
-            WHERE peer_ip = ? AND peer_port = ? AND scope = ?
-            "#,
-        )
-        .bind(format_system_time(reconciled_at))
-        .bind(peer_ip.to_string())
-        .bind(i64::from(peer_port))
-        .bind(scope)
-        .execute(&self.pool)
-        .await?;
+        expired: bool,
+    ) -> Result<()> {
+        if bans.is_empty() {
+            return Ok(());
+        }
 
-        Ok(result.rows_affected() > 0)
+        let reconciled_at = format_system_time(reconciled_at);
+        let mut tx = self.pool.begin().await?;
+        for ban in bans {
+            sqlx::query(
+                "UPDATE active_bans SET reconciled_at = ? WHERE peer_ip = ? AND peer_port = ? AND scope = ?",
+            )
+            .bind(&reconciled_at)
+            .bind(ban.peer_ip.to_string())
+            .bind(i64::from(ban.peer_port))
+            .bind(&ban.scope)
+            .execute(&mut *tx)
+            .await?;
+
+            if expired && let Some(torrent_hash) = ban.scope.strip_prefix("torrent:") {
+                sqlx::query(
+                    r#"
+                    UPDATE peer_offences SET ban_revoked_at = ? WHERE id = (
+                        SELECT id FROM peer_offences
+                        WHERE torrent_hash = ? AND peer_ip = ? AND peer_port = ?
+                            AND offence_number = ? AND reason_code = ? AND ban_revoked_at IS NULL
+                        ORDER BY banned_at, id
+                        LIMIT 1
+                    )
+                    "#,
+                )
+                .bind(&reconciled_at)
+                .bind(torrent_hash)
+                .bind(ban.peer_ip.to_string())
+                .bind(i64::from(ban.peer_port))
+                .bind(i64::from(ban.offence_number))
+                .bind(&ban.reason)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -690,6 +698,7 @@ impl Persistence {
         })
     }
 
+    #[cfg(test)]
     pub async fn revoke_peer_offence(
         &self,
         offence_id: i64,
@@ -2073,36 +2082,16 @@ mod tests {
         let loaded = persistence.load_active_bans().await.unwrap();
         assert_eq!(loaded, vec![ban.clone()]);
 
-        let expired_before = persistence
-            .list_expired_active_bans(UNIX_EPOCH + Duration::from_secs(3599))
+        assert!(loaded[0].is_active_at(UNIX_EPOCH + Duration::from_secs(3599)));
+        assert!(!loaded[0].is_active_at(UNIX_EPOCH + Duration::from_secs(3600)));
+
+        let reconciled_at = UNIX_EPOCH + Duration::from_secs(3700);
+        persistence
+            .reconcile_active_bans(std::slice::from_ref(&ban), reconciled_at, true)
             .await
             .unwrap();
-        assert!(expired_before.is_empty());
-
-        let expired_after = persistence
-            .list_expired_active_bans(UNIX_EPOCH + Duration::from_secs(3600))
-            .await
-            .unwrap();
-        assert_eq!(expired_after, vec![ban.clone()]);
-
-        assert!(
-            persistence
-                .mark_active_ban_reconciled(
-                    ban.peer_ip,
-                    ban.peer_port,
-                    &ban.scope,
-                    UNIX_EPOCH + Duration::from_secs(3700),
-                )
-                .await
-                .unwrap()
-        );
-        assert!(
-            persistence
-                .list_expired_active_bans(UNIX_EPOCH + Duration::from_secs(4000))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let reconciled = persistence.load_active_bans().await.unwrap();
+        assert_eq!(reconciled[0].reconciled_at, Some(reconciled_at));
 
         assert!(
             persistence

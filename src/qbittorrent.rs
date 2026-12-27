@@ -176,7 +176,8 @@ impl QbittorrentClient {
         self.normalize_torrent_peers(torrent_hash, &body)
     }
 
-    pub async fn apply_peer_ban(
+    #[cfg(test)]
+    async fn apply_peer_ban(
         &self,
         ban: &ActiveBanRecord,
         active_bans: &[ActiveBanRecord],
@@ -185,7 +186,7 @@ impl QbittorrentClient {
             .await
     }
 
-    pub async fn apply_peer_bans(
+    pub(crate) async fn apply_peer_bans(
         &self,
         bans: &[ActiveBanRecord],
         active_bans: &[ActiveBanRecord],
@@ -226,7 +227,7 @@ impl QbittorrentClient {
             .with_context(|| "failed to persist managed banned IPs after banning peers")
     }
 
-    pub async fn reconcile_expired_bans(
+    pub(crate) async fn reconcile_bans(
         &self,
         active_bans: &[ActiveBanRecord],
         previous_managed_bans: &[ActiveBanRecord],
@@ -1999,10 +2000,7 @@ mod tests {
             .apply_peer_ban(&added, std::slice::from_ref(&active))
             .await
             .unwrap();
-        client
-            .reconcile_expired_bans(&[added], &[active])
-            .await
-            .unwrap();
+        client.reconcile_bans(&[added], &[active]).await.unwrap();
     }
 
     #[test]
@@ -2061,7 +2059,7 @@ mod tests {
 
         let client = network_test_client(&server.uri());
         let result = client
-            .reconcile_expired_bans(
+            .reconcile_bans(
                 &[
                     active_ban("10.0.0.12", 51416, "torrent:xyz999"),
                     active_ban("10.0.0.11", 51414, "torrent:def456"),
@@ -2208,7 +2206,7 @@ mod tests {
         );
 
         let reconcile_result = client
-            .reconcile_expired_bans(
+            .reconcile_bans(
                 &[active_ban("10.0.0.11", 51414, "torrent:def456")],
                 &[
                     active_ban("10.0.0.10", 51413, "torrent:abc123"),

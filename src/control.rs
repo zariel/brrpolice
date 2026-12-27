@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     backoff::jittered_exponential_backoff,
+    bans::{BanMutation, BanRemoval},
     config::AppConfig,
     metrics::AppMetrics,
     persistence::{ActiveBanRecord, PendingBanIntentRecord, Persistence, RecoverySnapshot},
@@ -324,42 +325,22 @@ impl ControlLoop {
     }
 
     pub async fn recover_startup_state(&self) -> Result<RecoverySnapshot> {
+        let mutation = BanMutation::lock(&self.persistence, &self.qbittorrent).await;
         let snapshot = self.persistence.load_recovery_snapshot().await?;
         let now = std::time::SystemTime::now();
-        // Only unreconciled + unexpired rows represent bans that should still exist in qBittorrent.
-        let mut active_bans = snapshot
-            .active_bans
-            .iter()
-            .filter(|ban| ban.reconciled_at.is_none() && ban.expires_at > now)
-            .cloned()
-            .collect::<Vec<_>>();
-        let expired_bans = snapshot
-            .active_bans
-            .iter()
-            .filter(|ban| ban.reconciled_at.is_none() && ban.expires_at <= now)
-            .cloned()
-            .collect::<Vec<_>>();
-        let previously_managed_bans = active_bans
-            .iter()
-            .chain(expired_bans.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let sync_result = self
-            .qbittorrent
-            .reconcile_expired_bans(&active_bans, &previously_managed_bans)
-            .await?;
-        self.mark_expired_bans_reconciled(&expired_bans, now)
+        let reconciliation = mutation
+            .reconcile(&snapshot.active_bans, BanRemoval::Startup, now)
             .await?;
         let (replayed_pending_count, failed_pending_count) = self
-            .replay_pending_ban_intents(&snapshot.pending_ban_intents, &mut active_bans, now)
+            .replay_pending_ban_intents(&snapshot.pending_ban_intents, &mutation, now)
             .await?;
         self.refresh_gauges().await?;
         self.service_state.mark_recovery_complete();
         info!(
             peer_session_count = snapshot.peer_sessions.len(),
             active_ban_count = snapshot.active_bans.len(),
-            enforced_banned_ip_count = sync_result.banned_ips.len(),
-            expired_ban_count = expired_bans.len(),
+            enforced_banned_ip_count = reconciliation.managed_ip_count,
+            expired_ban_count = reconciliation.removed_count,
             pending_ban_intent_count = snapshot.pending_ban_intents.len(),
             replayed_pending_ban_count = replayed_pending_count,
             failed_pending_ban_replay_count = failed_pending_count,
@@ -452,10 +433,9 @@ impl ControlLoop {
     pub async fn run_poll_cycle(&mut self) -> Result<PollCycleResult> {
         let observed_at = std::time::SystemTime::now();
         let observed_at_rfc3339 = humantime::format_rfc3339_millis(observed_at).to_string();
-        self.reconcile_expired_bans(observed_at).await?;
+        let active_bans = self.reconcile_expired_bans(observed_at).await?;
         let torrents = self.qbittorrent.list_in_scope_torrents().await?;
         self.metrics.set_in_scope_torrents(torrents.len());
-        let mut active_bans = self.persistence.load_active_bans().await?;
         let mut peer_count = 0;
         let mut pending_ban_actions = Vec::new();
         let mut seen_peer_keys = HashSet::new();
@@ -521,13 +501,9 @@ impl ControlLoop {
                     .or(carryover.as_ref())
                     .map(|session| session.first_seen_at)
                     .unwrap_or(observed_at);
-                let has_active_ban = has_active_ban(
-                    &active_bans,
-                    peer.observation_id.peer_ip,
-                    peer.observation_id.peer_port,
-                    &torrent.hash,
-                    observed_at,
-                );
+                let has_active_ban = active_bans.iter().any(|ban| {
+                    ban.peer_ip == peer.observation_id.peer_ip && ban.is_active_at(observed_at)
+                });
                 let peer_context = PeerContext {
                     torrent: torrent_scope.clone(),
                     peer: peer.peer.clone(),
@@ -562,12 +538,7 @@ impl ControlLoop {
         }
 
         let ban_count = self
-            .enforce_pending_bans(
-                &pending_ban_actions,
-                &mut active_bans,
-                observed_at,
-                &observed_at_rfc3339,
-            )
+            .enforce_pending_bans(&pending_ban_actions, observed_at, &observed_at_rfc3339)
             .await?;
         self.maybe_run_retention_prune(observed_at).await;
         self.peer_decision_log_states
@@ -1253,7 +1224,6 @@ impl ControlLoop {
     async fn enforce_pending_bans(
         &self,
         actions: &[PendingBanAction],
-        active_bans: &mut Vec<ActiveBanRecord>,
         observed_at: std::time::SystemTime,
         observed_at_rfc3339: &str,
     ) -> Result<usize> {
@@ -1261,11 +1231,7 @@ impl ControlLoop {
             return Ok(0);
         }
 
-        let active_before = active_bans
-            .iter()
-            .filter(|ban| ban.reconciled_at.is_none() && ban.expires_at > observed_at)
-            .cloned()
-            .collect::<Vec<_>>();
+        let mutation = BanMutation::lock(&self.persistence, &self.qbittorrent).await;
         let mut requested_by_ip: HashMap<std::net::IpAddr, ActiveBanRecord> = HashMap::new();
         for action in actions {
             let requested = ActiveBanRecord {
@@ -1289,11 +1255,7 @@ impl ControlLoop {
         }
         let requested_bans = requested_by_ip.into_values().collect::<Vec<_>>();
 
-        if let Err(error) = self
-            .qbittorrent
-            .apply_peer_bans(&requested_bans, &active_before)
-            .await
-        {
+        if let Err(error) = mutation.apply(&requested_bans).await {
             for action in actions {
                 self.metrics.record_ban_failure();
                 log_ban_action!(
@@ -1344,9 +1306,6 @@ impl ControlLoop {
                     action.decision.offence_number,
                 )
                 .await?;
-            if let Some(active_ban) = stored.active_ban {
-                active_bans.push(active_ban);
-            }
             if !stored.duplicate_suppressed {
                 ban_count += 1;
                 self.metrics.record_ban_applied(
@@ -1448,48 +1407,28 @@ impl ControlLoop {
         *self.shutdown.borrow()
     }
 
-    async fn reconcile_expired_bans(&self, reconciled_at: std::time::SystemTime) -> Result<usize> {
-        let expired_bans = self
-            .persistence
-            .list_expired_active_bans(reconciled_at)
+    async fn reconcile_expired_bans(
+        &self,
+        reconciled_at: std::time::SystemTime,
+    ) -> Result<Vec<ActiveBanRecord>> {
+        let mutation = BanMutation::lock(&self.persistence, &self.qbittorrent).await;
+        let bans = self.persistence.load_active_bans().await?;
+        let reconciliation = mutation
+            .reconcile(&bans, BanRemoval::Expired, reconciled_at)
             .await?;
-        if expired_bans.is_empty() {
-            return Ok(0);
+        if reconciliation.removed_count != 0 {
+            self.metrics
+                .record_bans_expired(reconciliation.removed_count);
+            self.refresh_gauges().await?;
         }
 
-        let remaining_active_bans = self
-            .persistence
-            .load_active_bans()
-            .await?
-            .into_iter()
-            .filter(|ban| ban.reconciled_at.is_none() && ban.expires_at > reconciled_at)
-            .collect::<Vec<_>>();
-
-        self.qbittorrent
-            .reconcile_expired_bans(&remaining_active_bans, &expired_bans)
-            .await
-            .inspect_err(|error| {
-                warn!(
-                    expired_ban_count = expired_bans.len(),
-                    remaining_active_ban_count = remaining_active_bans.len(),
-                    reconciled_at = %format_timestamp(reconciled_at),
-                    error = ?error,
-                    "expired ban reconciliation failed"
-                );
-            })?;
-
-        self.mark_expired_bans_reconciled(&expired_bans, reconciled_at)
-            .await?;
-        self.metrics.record_bans_expired(expired_bans.len());
-        self.refresh_gauges().await?;
-
-        Ok(expired_bans.len())
+        Ok(reconciliation.remaining)
     }
 
     async fn replay_pending_ban_intents(
         &self,
         pending_ban_intents: &[PendingBanIntentRecord],
-        active_bans: &mut Vec<ActiveBanRecord>,
+        mutation: &BanMutation<'_>,
         recovered_at: std::time::SystemTime,
     ) -> Result<(usize, usize)> {
         let mut replayed = 0;
@@ -1513,7 +1452,7 @@ impl ControlLoop {
             let mut attempt = 0;
             loop {
                 match self
-                    .replay_pending_ban_intent(intent, active_bans, recovered_at)
+                    .replay_pending_ban_intent(intent, mutation, recovered_at)
                     .await
                 {
                     Ok(()) => {
@@ -1570,7 +1509,7 @@ impl ControlLoop {
     async fn replay_pending_ban_intent(
         &self,
         intent: &PendingBanIntentRecord,
-        active_bans: &mut Vec<ActiveBanRecord>,
+        mutation: &BanMutation<'_>,
         recovered_at: std::time::SystemTime,
     ) -> Result<()> {
         let ttl = intent
@@ -1619,11 +1558,7 @@ impl ControlLoop {
             reconciled_at: None,
         };
 
-        if let Err(error) = self
-            .qbittorrent
-            .apply_peer_ban(&active_ban, active_bans)
-            .await
-        {
+        if let Err(error) = mutation.apply(std::slice::from_ref(&active_ban)).await {
             self.persistence
                 .upsert_pending_ban_intent(&PendingBanIntentRecord {
                     last_error: error.to_string(),
@@ -1739,10 +1674,6 @@ impl ControlLoop {
                 return Err(error);
             }
         };
-        // A suppressed replay or a shorter overlapping ban leaves the active set intact.
-        if let Some(active_ban) = stored.active_ban {
-            active_bans.push(active_ban);
-        }
         self.persistence
             .delete_pending_ban_intent(
                 &intent.torrent_hash,
@@ -1829,64 +1760,6 @@ impl ControlLoop {
             }
         }
     }
-
-    async fn mark_expired_bans_reconciled(
-        &self,
-        expired_bans: &[ActiveBanRecord],
-        reconciled_at: std::time::SystemTime,
-    ) -> Result<()> {
-        for ban in expired_bans {
-            self.persistence
-                .mark_active_ban_reconciled(ban.peer_ip, ban.peer_port, &ban.scope, reconciled_at)
-                .await?;
-            self.revoke_expired_offence(ban, reconciled_at).await?;
-            info!(
-                scope = %ban.scope,
-                peer_ip = %ban.peer_ip,
-                peer_port = ban.peer_port,
-                offence_number = ban.offence_number,
-                created_at = %format_timestamp(ban.created_at),
-                expires_at = %format_timestamp(ban.expires_at),
-                reconciled_at = %format_timestamp(reconciled_at),
-                reason_code = %ban.reason,
-                "peer ban expired"
-            );
-        }
-
-        Ok(())
-    }
-
-    async fn revoke_expired_offence(
-        &self,
-        ban: &ActiveBanRecord,
-        revoked_at: std::time::SystemTime,
-    ) -> Result<()> {
-        let Some(torrent_hash) = ban.scope.strip_prefix("torrent:") else {
-            return Ok(());
-        };
-
-        let offences = self
-            .persistence
-            .load_peer_offences_by_ip(ban.peer_ip)
-            .await?;
-        if let Some(offence_id) = offences
-            .into_iter()
-            .find(|offence| {
-                offence.torrent_hash == torrent_hash
-                    && offence.peer_port == ban.peer_port
-                    && offence.offence_number == ban.offence_number
-                    && offence.reason_code == ban.reason
-                    && offence.ban_revoked_at.is_none()
-            })
-            .and_then(|offence| offence.id)
-        {
-            self.persistence
-                .revoke_peer_offence(offence_id, revoked_at)
-                .await?;
-        }
-
-        Ok(())
-    }
 }
 
 fn startup_retry_backoff(attempt: u32) -> Duration {
@@ -1949,18 +1822,6 @@ fn parse_hostname(input: &str) -> Option<String> {
     reqwest::Url::parse(input)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
-}
-
-fn has_active_ban(
-    active_bans: &[ActiveBanRecord],
-    peer_ip: std::net::IpAddr,
-    _peer_port: u16,
-    _torrent_hash: &str,
-    observed_at: std::time::SystemTime,
-) -> bool {
-    active_bans.iter().any(|ban| {
-        ban.peer_ip == peer_ip && ban.reconciled_at.is_none() && ban.expires_at > observed_at
-    })
 }
 
 #[cfg(test)]
